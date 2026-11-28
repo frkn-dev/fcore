@@ -21,7 +21,7 @@ use fcore::{
     Subscription, SubscriptionOperations,
 };
 
-use crate::postgres::report::{Observation, FAIL_STATES, OK_STATES};
+use crate::postgres::report::{Observation, SupportMessage, FAIL_STATES, OK_STATES};
 use crate::sync::MemSync;
 
 use super::admin::check_token;
@@ -53,6 +53,27 @@ pub struct BlockReportEnvelope {
     pub auth_data: Value,
     pub report_id: String,
     pub report: ReportBody,
+    /// Текст из формы «Напишите нам» (Настройки → Поддержка).
+    ///
+    /// Клиент кладёт его рядом с отчётом с 4.8.14.x, но api до 0.7.65 это поле
+    /// не объявлял, и serde молча его выбрасывал: юзер видел «Спасибо — мы
+    /// получили ваше сообщение», а сообщения не существовало нигде.
+    #[serde(default)]
+    pub feedback: Option<FeedbackBody>,
+}
+
+/// Сообщение поддержки из приложения.
+#[derive(Debug, Deserialize)]
+pub struct FeedbackBody {
+    /// UUID сообщения: клиент переотправляет его же после обрыва сети, поэтому
+    /// это ключ идемпотентности, а не описательное поле.
+    #[serde(default)]
+    pub feedback_id: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub attach_report: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1001,6 +1022,77 @@ where
     }
 }
 
+/// Сохраняет сообщение из формы «Напишите нам».
+///
+/// Своей ручки у формы нет: клиент кладёт `feedback` в тело `/v1/report/block`,
+/// рядом с обычным отчётом. Ошибки записи не влияют на ответ — отчёт важнее, а
+/// сообщение можно переотправить (клиент это делает сам при обрыве сети, ключ
+/// идемпотентности — `feedback_id`).
+async fn store_feedback<N, C, S>(
+    memory: &MemSync<N, C, S>,
+    req: &BlockReportEnvelope,
+    sub_id: Option<uuid::Uuid>,
+    ip: IpAddr,
+) where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    Connection: From<C>,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq + From<Subscription>,
+{
+    let Some(feedback) = req.feedback.as_ref() else {
+        return;
+    };
+
+    // Контракт с клиентом: 1…2000 символов после trim. Режем по символам, а не
+    // по байтам — иначе кириллица обрезалась бы посередине символа.
+    let text: String = feedback.message.trim().chars().take(2000).collect();
+    if text.trim().is_empty() {
+        return;
+    }
+
+    let id = feedback
+        .feedback_id
+        .as_deref()
+        .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+        .unwrap_or_else(uuid::Uuid::new_v4);
+    let geo = fcore::geoip::lookup_full(ip);
+    let (app_version, platform, os) = app_fields(&req.report.app);
+
+    let row = SupportMessage {
+        id,
+        subscription_id: sub_id,
+        support_tag: opt_trimmed(&req.report.support_tag, 64),
+        message: text,
+        lang: opt_trimmed(&feedback.lang, 8),
+        attach_report: feedback.attach_report,
+        app_version: Some(app_version),
+        platform: Some(platform),
+        os,
+        client_country: geo.country.clone(),
+        report_id: Some(req.report_id.clone()),
+    };
+
+    match memory.db.report().insert_support_message(&row).await {
+        Ok(true) => tracing::info!(
+            support_message = %row.id,
+            subscription = ?sub_id,
+            "support: message stored"
+        ),
+        Ok(false) => tracing::debug!(
+            support_message = %row.id,
+            "support: message already stored"
+        ),
+        Err(e) => tracing::error!("support: cannot store message {}: {e}", row.id),
+    }
+}
+
 pub async fn gateway_block_report_handler<N, C, S>(
     req: BlockReportEnvelope,
     memory: MemSync<N, C, S>,
@@ -1038,6 +1130,11 @@ where
     }
 
     let target = &req.report.target;
+    // Сообщение поддержки храним до валидации цели: юзер пишет в поддержку, и
+    // битая цель в том же запросе — не повод потерять текст. Отдельного
+    // эндпойнта у формы нет, она едет этим же телом.
+    store_feedback(&memory, &req, sub_id, ip).await;
+
     if target.port < 1 || target.port > 65535 {
         return Ok(json_status(400, "invalid_port"));
     }
@@ -1541,6 +1638,93 @@ where
     }
 }
 
+/// Фильтры списка сообщений поддержки.
+#[derive(Debug, Deserialize)]
+pub struct SupportMessagesQuery {
+    #[serde(default)]
+    pub subscription: Option<String>,
+    /// `true` — только те, что ещё не ушли в канал поддержки.
+    #[serde(default)]
+    pub undelivered: Option<bool>,
+    /// Курсор: `created_at` последнего сообщения предыдущей страницы (ISO).
+    #[serde(default)]
+    pub before: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// GET /v1/admin/support/messages — сообщения из формы «Напишите нам».
+///
+/// Дашборд показывает их списком; `delivered_at = null` означает, что до
+/// человека сообщение ещё не дошло (Telegram не настроен или канал лежал) —
+/// это и есть рабочая очередь поддержки.
+pub async fn admin_support_messages_handler<N, C, S>(
+    query: SupportMessagesQuery,
+    memory: MemSync<N, C, S>,
+    admin_enabled: bool,
+    admin_token: String,
+    auth_header: Option<String>,
+) -> Result<warp::reply::Response, Rejection>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    Connection: From<C>,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq + From<Subscription>,
+{
+    if !admin_enabled {
+        return Ok(json_status(404, "not found"));
+    }
+    if !check_token(auth_header, &admin_token) {
+        return Ok(json_status(401, "unauthorized"));
+    }
+
+    let subscription = match query.subscription.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<uuid::Uuid>() {
+            Ok(v) => Some(v),
+            Err(_) => return Ok(json_status(400, "invalid_subscription")),
+        },
+        _ => None,
+    };
+    let before = match query.before.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match DateTime::parse_from_rfc3339(raw.trim()) {
+            Ok(v) => Some(v.with_timezone(&Utc)),
+            Err(_) => return Ok(json_status(400, "invalid_before")),
+        },
+        _ => None,
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+
+    match memory
+        .db
+        .report()
+        .list_support_messages(subscription, query.undelivered.unwrap_or(false), before, limit)
+        .await
+    {
+        Ok(rows) => {
+            let count = rows.len();
+            Ok(warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({
+                    "count": count,
+                    "messages": rows,
+                })),
+                warp::http::StatusCode::OK,
+            )
+            .into_response())
+        }
+        Err(err) => {
+            tracing::error!("support messages failed: {err}");
+            Ok(json_status(500, "support_messages_failed"))
+        }
+    }
+}
+
 /// Складывает строки наблюдений в отчёты по `batch_id` и подмешивает пул ноды.
 async fn group_observations<N, C, S>(rows: Vec<Value>, memory: &MemSync<N, C, S>) -> Vec<Value>
 where
@@ -1849,6 +2033,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Форма «Напишите нам» едет в теле `/v1/report/block` полем `feedback`.
+    /// До 0.7.65 поля не было в структуре, и serde выбрасывал его целиком:
+    /// этот тест и есть защита от повторения — он падает, если поле снова
+    /// перестанет разбираться.
+    #[test]
+    fn block_report_parses_the_support_feedback() {
+        let body = serde_json::json!({
+            "auth_data": {"id": "f76c2814-f9ed-4a40-a231-d34ec51f7584"},
+            "report_id": "11111111-2222-3333-4444-555555555555",
+            "report": {
+                "app": {"version": "4.8.14", "platform": "ios", "os": "26.6.2"},
+                "support_tag": "8f340c8a",
+                "target": {"host": "1.2.3.4", "port": 443, "protocol": "awg-mobile"}
+            },
+            "feedback": {
+                "feedback_id": "22222222-3333-4444-5555-666666666666",
+                "message": "  не подключается на LTE  ",
+                "lang": "ru",
+                "attach_report": true
+            }
+        });
+
+        let parsed: BlockReportEnvelope =
+            serde_json::from_value(body).expect("a report with feedback must parse");
+        let feedback = parsed.feedback.expect("feedback must survive serde");
+        assert_eq!(feedback.feedback_id.as_deref(), Some("22222222-3333-4444-5555-666666666666"));
+        assert_eq!(feedback.message.trim(), "не подключается на LTE");
+        assert_eq!(feedback.lang.as_deref(), Some("ru"));
+        assert!(feedback.attach_report);
+    }
+
+    /// Старый клиент поля не шлёт — это валидный отчёт, а не ошибка разбора.
+    #[test]
+    fn block_report_without_feedback_still_parses() {
+        let body = serde_json::json!({
+            "auth_data": {"id": "f76c2814-f9ed-4a40-a231-d34ec51f7584"},
+            "report_id": "11111111-2222-3333-4444-555555555555",
+            "report": {"target": {"host": "1.2.3.4", "port": 443, "protocol": "awg"}}
+        });
+        let parsed: BlockReportEnvelope = serde_json::from_value(body).unwrap();
+        assert!(parsed.feedback.is_none());
+    }
 
     /// Clients from 4.8.14.1xx send the rich payload under `report`; the first
     /// generation put those fields at the top level. Both must parse, and a

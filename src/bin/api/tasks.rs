@@ -54,6 +54,13 @@ pub trait Tasks {
     /// created for `stale_device_days`), so the device cap does not fill with
     /// phones that no longer exist.
     async fn reap_stale_devices(&self, interval_sec: u64);
+    /// Доставляет сообщения из формы «Напишите нам» в канал поддержки.
+    ///
+    /// Сообщение пишется в БД прямо в обработчике отчёта (юзер не должен ждать
+    /// внешний HTTP), а эта задача шлёт его в Telegram и отмечает доставку.
+    /// Недоставленное остаётся в базе с текстом ошибки: оно видно в дашборде,
+    /// и попытки повторяются, пока не кончатся (`SUPPORT_DELIVERY_MAX_ATTEMPTS`).
+    async fn deliver_support_messages(&self, interval_sec: u64);
     /// Revoke live peers that were not used for `peer_idle_days`, or whose
     /// subscription/grant no longer backs them.
     async fn reap_idle_peers(&self, interval_sec: u64);
@@ -751,6 +758,89 @@ where
                         "expire_grants: cannot revoke {} of {}: {}",
                         env, sub_id, e
                     ),
+                }
+            }
+        }
+    }
+
+    async fn deliver_support_messages(&self, interval_sec: u64) {
+        let cfg = self.settings.alerts.clone();
+        if !cfg.can_deliver() {
+            // Не ошибка: сообщения всё равно пишутся в БД и видны в дашборде,
+            // теряется только мгновенное уведомление. Спим, а не выходим —
+            // runtime считает завершившуюся задачу аварией.
+            tracing::warn!(
+                "support: no delivery channel configured (telegram token={}, chat={}) — messages stay in the database only",
+                cfg.telegram_bot_token.is_some(),
+                cfg.telegram_chat_id.is_some()
+            );
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        }
+
+        let client = reqwest::Client::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_sec));
+
+        loop {
+            interval.tick().await;
+
+            let pending = match self
+                .sync
+                .db
+                .report()
+                .undelivered_support_messages(20)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::error!("support: cannot list undelivered messages: {e}");
+                    continue;
+                }
+            };
+
+            for msg in pending {
+                let text = format!(
+                    "✉️ Поддержка из приложения\n\n{}\n\n— подписка: {}\n— support tag: {}\n— приложение: {} / {}\n— язык: {}\n— отчёт приложен: {}\n— id: {}",
+                    msg.message,
+                    msg.subscription_id
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "—".to_string()),
+                    msg.support_tag.as_deref().unwrap_or("—"),
+                    msg.app_version.as_deref().unwrap_or("—"),
+                    msg.platform.as_deref().unwrap_or("—"),
+                    msg.lang.as_deref().unwrap_or("—"),
+                    if msg.attach_report { "да" } else { "нет" },
+                    msg.id
+                );
+                let subject = format!(
+                    "[FRKN] поддержка: {}",
+                    msg.support_tag.as_deref().unwrap_or("сообщение")
+                );
+
+                let delivered = crate::alerts::notify(&cfg, &client, &subject, "support", &text)
+                    .await;
+
+                let attempt = msg.attempts + 1;
+                if delivered {
+                    if let Err(e) = self
+                        .sync
+                        .db
+                        .report()
+                        .mark_support_delivered(msg.id, attempt, None)
+                        .await
+                    {
+                        tracing::error!("support: delivered but not marked {}: {e}", msg.id);
+                    }
+                    tracing::info!("support: message {} delivered", msg.id);
+                } else if let Err(e) = self
+                    .sync
+                    .db
+                    .report()
+                    .mark_support_delivered(msg.id, attempt, Some("delivery failed"))
+                    .await
+                {
+                    tracing::error!("support: cannot record delivery failure {}: {e}", msg.id);
                 }
             }
         }

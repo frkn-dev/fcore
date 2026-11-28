@@ -125,6 +125,14 @@ where
             tracing::warn!("alerts: task not started (no telegram token/chat_id)");
         }
 
+        spawn_task("deliver_support_messages", {
+            let service = Arc::clone(&self);
+            // Раз в минуту: юзер ждёт ответа в поддержке, а не в базе.
+            async move {
+                service.deliver_support_messages(60).await;
+            }
+        });
+
         spawn_task("purge_block_observations", {
             let service = Arc::clone(&self);
             // Раз в сутки: сырые наблюдения живут 30 дней.

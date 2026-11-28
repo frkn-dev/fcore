@@ -1586,6 +1586,35 @@ where
                 },
             );
 
+        // GET /v1/admin/support/messages — сообщения из формы «Напишите нам».
+        let get_support_messages_route = warp::get()
+            .and(warp::path("v1"))
+            .and(warp::path("admin"))
+            .and(warp::path("support"))
+            .and(warp::path("messages"))
+            .and(warp::path::end())
+            .and(warp::query::<crate::http::handlers::report::SupportMessagesQuery>())
+            .and(with_sync(self.sync.clone()))
+            .and(with_param_bool(admin_enabled))
+            .and(with_param_string(admin_token.clone()))
+            .and(warp::header::optional::<String>("authorization"))
+            .and_then(
+                |query: crate::http::handlers::report::SupportMessagesQuery,
+                 sync: MemSync<N, C, S>,
+                 admin_enabled: bool,
+                 admin_token: String,
+                 auth_header: Option<String>| async move {
+                    crate::http::handlers::report::admin_support_messages_handler(
+                        query,
+                        sync,
+                        admin_enabled,
+                        admin_token,
+                        auth_header,
+                    )
+                    .await
+                },
+            );
+
         // GET /v1/admin/usage/exit — кто через какой выход ходил.
         let get_exit_usage_admin_route = warp::get()
             .and(warp::path("v1"))
@@ -2444,6 +2473,7 @@ where
             .or(get_block_report_admin_route)
             .or(get_client_reports_route)
             .or(get_report_observations_route)
+            .or(get_support_messages_route)
             .or(get_connect_stats_route)
             .or(get_exit_usage_admin_route)
             .or(get_entry_usage_admin_route)

@@ -157,6 +157,47 @@ pub struct PgReport {
     pub manager: Arc<Mutex<PgClientManager>>,
 }
 
+/// Сообщение из формы «Напишите нам» в приложении.
+///
+/// Приходит в теле `/v1/report/block` полем `feedback` вместе с обычным
+/// отчётом. Хранится отдельно от наблюдений: у него нет цели, зато есть
+/// доставка (Telegram-канал поддержки) и статус доставки, по которому
+/// задача `deliver_support_messages` повторяет попытку.
+#[derive(Debug, Clone)]
+pub struct SupportMessage {
+    pub id: uuid::Uuid,
+    pub subscription_id: Option<uuid::Uuid>,
+    pub support_tag: Option<String>,
+    pub message: String,
+    pub lang: Option<String>,
+    pub attach_report: bool,
+    pub app_version: Option<String>,
+    pub platform: Option<String>,
+    pub os: Option<String>,
+    pub client_country: Option<String>,
+    pub report_id: Option<String>,
+}
+
+/// Сообщение, ещё не ушедшее в канал поддержки.
+#[derive(Debug, Clone)]
+pub struct UndeliveredSupportMessage {
+    pub id: uuid::Uuid,
+    pub subscription_id: Option<uuid::Uuid>,
+    pub support_tag: Option<String>,
+    pub message: String,
+    pub lang: Option<String>,
+    pub attach_report: bool,
+    pub app_version: Option<String>,
+    pub platform: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub attempts: i64,
+}
+
+/// Сколько попыток доставки делаем, прежде чем оставить сообщение в базе с
+/// ошибкой и перестать дёргать канал. Сообщение при этом никуда не девается:
+/// его видно в дашборде.
+pub const SUPPORT_DELIVERY_MAX_ATTEMPTS: i64 = 12;
+
 impl PgReport {
     pub fn new(manager: Arc<Mutex<PgClientManager>>) -> Self {
         Self { manager }
@@ -286,6 +327,38 @@ impl PgReport {
                     ON connection_attempts (report_id);
                 CREATE INDEX IF NOT EXISTS block_obs_batch
                     ON block_observations (batch_id);
+
+                -- Сообщения из формы «Напишите нам» в приложении.
+                --
+                -- Клиент присылает их в теле /v1/report/block полем
+                -- `feedback`; до этой таблицы они молча выбрасывались
+                -- serde, и юзер получал «мы получили ваше сообщение»
+                -- в пустоту. Отдельная таблица, а не колонка в
+                -- block_observations: у сообщения нет цели и нет
+                -- наблюдения, зато есть доставка (Telegram) и статус.
+                CREATE TABLE IF NOT EXISTS support_messages (
+                    id               uuid PRIMARY KEY,
+                    subscription_id  uuid,
+                    support_tag      text,
+                    message          text NOT NULL,
+                    lang             text,
+                    attach_report    boolean NOT NULL DEFAULT false,
+                    app_version      text,
+                    platform         text,
+                    os               text,
+                    client_country   char(2),
+                    report_id        text,
+                    delivered_at     timestamptz,
+                    delivery_error   text,
+                    created_at       timestamptz NOT NULL DEFAULT now()
+                );
+
+                CREATE INDEX IF NOT EXISTS support_messages_time
+                    ON support_messages (created_at DESC);
+                -- Задача доставки ходит только по недоставленным.
+                CREATE INDEX IF NOT EXISTS support_messages_undelivered
+                    ON support_messages (created_at)
+                    WHERE delivered_at IS NULL;
                 "#,
             )
             .await?;
@@ -915,6 +988,190 @@ impl PgReport {
                     "fail_ratio": (ratio * 100.0).round() / 100.0,
                     "judged": judged,
                     "verdict": verdict,
+                })
+            })
+            .collect())
+    }
+
+    // ---------------------------------------------------------------
+    // Сообщения из формы поддержки
+    // ---------------------------------------------------------------
+
+    /// Сохраняет сообщение. `false` — такое уже есть (клиент повторил запрос
+    /// с тем же `feedback_id` после обрыва сети).
+    pub async fn insert_support_message(&self, m: &SupportMessage) -> Result<bool> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let inserted = client
+            .execute(
+                r#"
+                INSERT INTO support_messages (
+                    id, subscription_id, support_tag, message, lang, attach_report,
+                    app_version, platform, os, client_country, report_id
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text::char(2),$11)
+                ON CONFLICT (id) DO NOTHING
+                "#,
+                &[
+                    &m.id,
+                    &m.subscription_id,
+                    &m.support_tag,
+                    &m.message,
+                    &m.lang,
+                    &m.attach_report,
+                    &m.app_version,
+                    &m.platform,
+                    &m.os,
+                    &m.client_country,
+                    &m.report_id,
+                ],
+            )
+            .await?;
+
+        Ok(inserted > 0)
+    }
+
+    /// Недоставленные сообщения, самые старые первыми.
+    ///
+    /// `attempts` считается по `delivery_error`, который задача пишет при
+    /// неудаче (`attempt #N: …`), поэтому отдельной колонки не нужно —
+    /// сообщение, у которого попытки кончились, выпадает из выборки.
+    pub async fn undelivered_support_messages(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<UndeliveredSupportMessage>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT id, subscription_id, support_tag, message, lang, attach_report,
+                       app_version, platform, created_at, delivery_error
+                  FROM support_messages
+                 WHERE delivered_at IS NULL
+                   -- Номер попытки живёт в тексте ошибки (`attempt #N: …`).
+                   -- Сообщение, у которого попытки кончились, остаётся в базе
+                   -- (его видно в дашборде), но канал больше не дёргает.
+                   AND coalesce(
+                         substring(delivery_error from 'attempt #([0-9]+)')::int, 0
+                       ) < $2
+                 ORDER BY created_at
+                 LIMIT $1
+                "#,
+                &[&limit, &SUPPORT_DELIVERY_MAX_ATTEMPTS],
+            )
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let error: Option<String> = r.get("delivery_error");
+                let attempts = error
+                    .as_deref()
+                    .and_then(|e| e.strip_prefix("attempt #"))
+                    .and_then(|rest| rest.split(':').next())
+                    .and_then(|n| n.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                UndeliveredSupportMessage {
+                    id: r.get("id"),
+                    subscription_id: r.get("subscription_id"),
+                    support_tag: r.get("support_tag"),
+                    message: r.get("message"),
+                    lang: r.get("lang"),
+                    attach_report: r.get("attach_report"),
+                    app_version: r.get("app_version"),
+                    platform: r.get("platform"),
+                    created_at: r.get("created_at"),
+                    attempts,
+                }
+            })
+            .collect())
+    }
+
+    /// Отмечает доставку. `error = None` — ушло; `Some` — попытка не удалась,
+    /// текст пишется в `delivery_error` вместе с номером попытки, чтобы
+    /// `undelivered_support_messages` перестал отдавать сообщение после
+    /// `SUPPORT_DELIVERY_MAX_ATTEMPTS`.
+    pub async fn mark_support_delivered(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        match error {
+            None => {
+                client
+                    .execute(
+                        "UPDATE support_messages SET delivered_at = now(), delivery_error = NULL WHERE id = $1",
+                        &[&id],
+                    )
+                    .await?;
+            }
+            Some(text) => {
+                let marker = format!("attempt #{}: {}", attempt, text);
+                client
+                    .execute(
+                        "UPDATE support_messages SET delivery_error = $2 WHERE id = $1",
+                        &[&id, &marker],
+                    )
+                    .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Список для админки и дашборда: новые сверху, с фильтрами по подписке
+    /// и по «только недоставленные».
+    pub async fn list_support_messages(
+        &self,
+        subscription: Option<uuid::Uuid>,
+        undelivered_only: bool,
+        before: Option<DateTime<Utc>>,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT id, subscription_id, support_tag, message, lang, attach_report,
+                       app_version, platform, os, client_country, report_id,
+                       delivered_at, delivery_error, created_at
+                  FROM support_messages
+                 WHERE ($1::uuid IS NULL OR subscription_id = $1)
+                   AND (NOT $2::boolean OR delivered_at IS NULL)
+                   AND ($3::timestamptz IS NULL OR created_at < $3)
+                 ORDER BY created_at DESC
+                 LIMIT $4
+                "#,
+                &[&subscription, &undelivered_only, &before, &limit],
+            )
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.get::<_, uuid::Uuid>("id"),
+                    "subscription_id": r.get::<_, Option<uuid::Uuid>>("subscription_id"),
+                    "support_tag": r.get::<_, Option<String>>("support_tag"),
+                    "message": r.get::<_, String>("message"),
+                    "lang": r.get::<_, Option<String>>("lang"),
+                    "attach_report": r.get::<_, bool>("attach_report"),
+                    "app_version": r.get::<_, Option<String>>("app_version"),
+                    "platform": r.get::<_, Option<String>>("platform"),
+                    "os": r.get::<_, Option<String>>("os"),
+                    "client_country": r.get::<_, Option<String>>("client_country"),
+                    "report_id": r.get::<_, Option<String>>("report_id"),
+                    "delivered_at": r.get::<_, Option<DateTime<Utc>>>("delivered_at"),
+                    "delivery_error": r.get::<_, Option<String>>("delivery_error"),
+                    "created_at": r.get::<_, DateTime<Utc>>("created_at"),
                 })
             })
             .collect())
