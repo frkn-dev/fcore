@@ -1071,9 +1071,14 @@ impl PgPeers {
             {
                 tx.query_one(
                     r#"
-                    SELECT COALESCE(SUM(uplink_bytes + downlink_bytes), 0)::BIGINT AS used
-                      FROM subscription_traffic
-                     WHERE subscription_id = $1 AND period = 'day'
+                    SELECT COALESCE(SUM(t.uplink_bytes + t.downlink_bytes), 0)::BIGINT AS used
+                      FROM subscription_traffic t
+                     WHERE t.subscription_id = $1
+                       AND t.period = 'day'
+                       AND t.bucket >= (SELECT min(a.created_at)
+                                          FROM subscription_access a
+                                         WHERE a.subscription_id = $1
+                                           AND a.plan = 'lite')
                     "#,
                     &[&subscription_id],
                 )
@@ -2080,11 +2085,18 @@ impl PgPeers {
                   FROM subscription_access g
                  WHERE g.revoked_at IS NULL
                    AND g.traffic_limit IS NOT NULL
+                   -- Same window as `used_bytes_all`: from the first lite
+                   -- purchase, so a long unlimited history never counts
+                   -- against a freshly bought package.
                    AND COALESCE((
                         SELECT SUM(t.uplink_bytes + t.downlink_bytes)
                           FROM subscription_traffic t
                          WHERE t.subscription_id = g.subscription_id
                            AND t.period = 'day'
+                           AND t.bucket >= (SELECT min(a.created_at)
+                                              FROM subscription_access a
+                                             WHERE a.subscription_id = g.subscription_id
+                                               AND a.plan = 'lite')
                        ), 0) >= g.traffic_limit
                 "#,
                 &[],
@@ -2106,11 +2118,17 @@ impl PgPeers {
     // --------------------------------------------------------------- traffic
     /// Lifetime traffic of the subscription in one env (daily rows only;
     /// monthly rows are a separate aggregate and would double count).
-    /// Lifetime traffic of the subscription across every env (daily rows only).
+    /// Traffic that counts against the subscription's traffic package: every
+    /// env (one package covers the whole subscription, so a v1 connection in
+    /// `dev` spends it exactly like a peer on the grant's own shard), counted
+    /// **from the moment the package was bought**.
     ///
-    /// This is the number a volume grant meters: one package covers the whole
-    /// subscription, so traffic burned through a v1 connection in `dev` spends
-    /// the same quota as a peer on the grant's own shard.
+    /// The baseline matters: a long-lived Standard subscriber who buys a 10 GiB
+    /// package has years of unlimited history behind them, and charging that
+    /// history to a fresh package revoked it within one sweep. `created_at` of
+    /// the lite grant is that baseline — it survives top-ups (the row is
+    /// updated in place, so the meter keeps running from the first purchase)
+    /// and a subscription without a lite grant falls back to its lifetime.
     pub async fn used_bytes_all(&self, subscription_id: Uuid) -> Result<i64> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
@@ -2118,9 +2136,14 @@ impl PgPeers {
         let row = client
             .query_one(
                 r#"
-                SELECT COALESCE(SUM(uplink_bytes + downlink_bytes), 0)::BIGINT AS used
-                FROM subscription_traffic
-                WHERE subscription_id = $1 AND period = 'day'
+                SELECT COALESCE(SUM(t.uplink_bytes + t.downlink_bytes), 0)::BIGINT AS used
+                  FROM subscription_traffic t
+                 WHERE t.subscription_id = $1
+                   AND t.period = 'day'
+                   AND t.bucket >= COALESCE(
+                         (SELECT min(a.created_at) FROM subscription_access a
+                           WHERE a.subscription_id = $1 AND a.plan = 'lite'),
+                         'epoch'::timestamptz)
                 "#,
                 &[&subscription_id],
             )
