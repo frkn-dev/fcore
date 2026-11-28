@@ -69,6 +69,12 @@ pub struct NodeMetricsSnapshot {
     /// Of those, the ones whose counter grew in the last few minutes: an up
     /// but idle tunnel is not traffic.
     pub clients_active: Option<u64>,
+    /// Connections whose peer handshake is fresh (`user.traffic.online`), i.e.
+    /// devices that are actually connected right now. Different from
+    /// `clients_active`: a device that handshakes and then sends nothing is
+    /// online but not moving traffic. `None` when the node publishes no such
+    /// series — the caller must not read it as "nobody is connected".
+    pub peers_online: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -81,6 +87,17 @@ pub struct AdminNode {
     pub label: String,
     pub cluster: Option<String>,
     pub country: String,
+    /// Country as the node declares it for humans (`pool_country_name`), for
+    /// panels that show a name instead of an ISO code. `None` on nodes whose
+    /// config predates the field.
+    pub country_name: Option<String>,
+    /// Pool the node serves (`eu`, `ru`, `at`…). `None` for nodes that declare
+    /// none — the shard view groups by pool, so it needs the value.
+    pub pool: Option<String>,
+    /// Protocols the node announces as inbounds (`AmneziaWg`, `Hysteria2`, …),
+    /// deduplicated and sorted. A shard's protocol set is the union over its
+    /// nodes, which is what answers "what does this park actually serve".
+    pub protocols: Vec<String>,
     pub metrics: NodeMetricsSnapshot,
 }
 
@@ -95,9 +112,33 @@ impl From<&Node> for AdminNode {
             label: node.label.clone(),
             cluster: node.cluster.clone(),
             country: node.country.clone(),
+            country_name: node.pool_country_name.clone(),
+            pool: node.pool.clone(),
+            protocols: node_protocols(node),
             metrics: NodeMetricsSnapshot::default(),
         }
     }
+}
+
+/// Inbound tags of a node as plain strings, sorted and deduplicated.
+///
+/// The tag is a `ProtoTag`, whose serde name is the same identifier the clients
+/// use (`AmneziaWg`, `VlessTcpReality`, …); `Debug` is only the fallback, so an
+/// unknown future variant still shows up instead of being dropped.
+fn node_protocols(node: &Node) -> Vec<String> {
+    let mut out: Vec<String> = node
+        .inbounds
+        .keys()
+        .map(|tag| {
+            serde_json::to_value(tag)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{tag:?}"))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[derive(Serialize)]
@@ -334,6 +375,11 @@ where
         // activity is judged over five minutes — a tunnel that is up but idle
         // must not look like traffic.
         let tunnels = metrics.node_tunnels(&node.uuid, TUNNEL_FRESH_MS, TUNNEL_ACTIVE_WINDOW_MS);
+        // Handshakes, not bytes: `user.traffic.online` is published per
+        // connection with the node's own handshake check already applied, so an
+        // enabled shard whose every node reports zero here has nobody connected
+        // even though its nodes answer health checks.
+        let peers_online = metrics.node_online_peers(&node.uuid);
 
         admin_node.metrics = NodeMetricsSnapshot {
             memory_used_bytes: mem_used,
@@ -346,6 +392,7 @@ where
             load_percent,
             clients: tunnels.map(|t| t.total as u64),
             clients_active: tunnels.map(|t| t.active as u64),
+            peers_online: peers_online.map(|v| v.round() as u64),
         };
 
         nodes.push(admin_node);
