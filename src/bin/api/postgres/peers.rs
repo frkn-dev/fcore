@@ -2135,6 +2135,153 @@ impl PgPeers {
             .collect())
     }
 
+    /// Raise every quota grant of the subscription by the volume just bought.
+    ///
+    /// A lite grant holds «bought N» and is blocked when the metered usage
+    /// reaches it. A top-up used to bump only `subscriptions.limit_bytes`, so a
+    /// grant that had already closed on `quota` could never reopen and a live
+    /// one kept the old, smaller number — the customer paid and stayed cut off.
+    /// `add_bytes` is the volume of THIS purchase: each grant grows by it, which
+    /// keeps the per-grant meter (and its `max(created_at)` window) intact.
+    /// Returns the rows the caller writes back into memory.
+    pub async fn sync_quota_grants(
+        &self,
+        subscription_id: Uuid,
+        add_bytes: i64,
+    ) -> Result<Vec<RenewedGrant>> {
+        if add_bytes <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+        let tx = client.transaction().await?;
+
+        let rows = tx
+            .query(
+                r#"
+                SELECT g.id, g.env, g.plan, g.protos, g.sources, g.expires_at,
+                       g.traffic_limit, g.revoked_at, g.revoked_reason,
+                       COALESCE((
+                           SELECT SUM(t.uplink_bytes + t.downlink_bytes)
+                             FROM subscription_traffic t
+                            WHERE t.subscription_id = g.subscription_id
+                              AND t.period = 'day'
+                              AND t.bucket >= CASE
+                                    WHEN (SELECT s.plan_kind::text FROM subscriptions s
+                                           WHERE s.id = g.subscription_id) = 'lite'
+                                      THEN 'epoch'::timestamptz
+                                    ELSE COALESCE((SELECT max(a.created_at)
+                                                     FROM subscription_access a
+                                                    WHERE a.subscription_id = g.subscription_id
+                                                      AND a.plan = 'lite'),
+                                                  'epoch'::timestamptz)
+                                  END
+                              AND t.env NOT IN (
+                                    SELECT u.env FROM subscription_access u
+                                     WHERE u.subscription_id = g.subscription_id
+                                       AND u.revoked_at IS NULL
+                                       AND u.traffic_limit IS NULL)
+                       ), 0)::BIGINT AS used
+                  FROM subscription_access g
+                 WHERE g.subscription_id = $1 AND g.traffic_limit IS NOT NULL
+                   -- Only the grants this purchase belongs to: the live ones,
+                   -- and the newest row (which may be the one the meter just
+                   -- closed and which this top-up reopens). An older package
+                   -- superseded by a re-buy must not grow, or a single payment
+                   -- would resurrect a second card on a different shard.
+                   AND (g.revoked_at IS NULL
+                        OR g.created_at = (SELECT max(a.created_at)
+                                             FROM subscription_access a
+                                            WHERE a.subscription_id = $1
+                                              AND a.plan = 'lite'))
+                 ORDER BY g.env
+                 FOR UPDATE
+                "#,
+                &[&subscription_id],
+            )
+            .await?;
+
+        let mut renewed = Vec::new();
+        for row in &rows {
+            let id: Uuid = row.get("id");
+            let used: i64 = row.get("used");
+            let old_limit: Option<i64> = row.get("traffic_limit");
+            let revoked_reason: Option<String> = row.get("revoked_reason");
+            let was_live = row.get::<_, Option<DateTime<Utc>>>("revoked_at").is_none();
+            let access = access_from_row(row);
+            let new_limit = old_limit.unwrap_or(0).saturating_add(add_bytes);
+
+            if used >= new_limit {
+                // Still spent even after the top-up: a live grant closes now, a
+                // closed one stays closed (nothing to reopen yet).
+                if was_live {
+                    tx.execute(
+                        r#"
+                        UPDATE subscription_access
+                           SET traffic_limit = $2, revoked_at = now(),
+                               revoked_reason = 'quota', updated_at = now()
+                         WHERE id = $1
+                        "#,
+                        &[&id, &new_limit],
+                    )
+                    .await?;
+                    renewed.push(RenewedGrant {
+                        row: AccessRow {
+                            traffic_limit: Some(new_limit),
+                            ..access
+                        },
+                        revived: false,
+                        revoked_reason: Some(crate::peers::REVOKE_QUOTA.to_string()),
+                    });
+                } else {
+                    tx.execute(
+                        "UPDATE subscription_access SET traffic_limit = $2, updated_at = now() WHERE id = $1",
+                        &[&id, &new_limit],
+                    )
+                    .await?;
+                }
+                continue;
+            }
+
+            // Room again: raise the number and reopen a grant the meter closed.
+            // An explicit revocation (`user`, `subscription_ended`) is not ours
+            // to undo.
+            let reopen = !was_live && revoked_reason.as_deref() == Some(crate::peers::REVOKE_QUOTA);
+            if !was_live && !reopen {
+                tx.execute(
+                    "UPDATE subscription_access SET traffic_limit = $2, updated_at = now() WHERE id = $1",
+                    &[&id, &new_limit],
+                )
+                .await?;
+                continue;
+            }
+
+            tx.execute(
+                r#"
+                UPDATE subscription_access
+                   SET traffic_limit = $2, updated_at = now(),
+                       revoked_at = CASE WHEN $3 THEN NULL ELSE revoked_at END,
+                       revoked_reason = CASE WHEN $3 THEN NULL ELSE revoked_reason END
+                 WHERE id = $1
+                "#,
+                &[&id, &new_limit, &reopen],
+            )
+            .await?;
+
+            renewed.push(RenewedGrant {
+                row: AccessRow {
+                    traffic_limit: Some(new_limit),
+                    ..access
+                },
+                revived: reopen,
+                revoked_reason,
+            });
+        }
+
+        tx.commit().await?;
+        Ok(renewed)
+    }
+
     // --------------------------------------------------------------- traffic
     /// Lifetime traffic of the subscription in one env (daily rows only;
     /// monthly rows are a separate aggregate and would double count).

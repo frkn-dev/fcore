@@ -911,6 +911,32 @@ where
             "Subscription {} limit updated to {} bytes",
             sub_id, new_limit
         );
+
+        // Every quota grant grows by the volume just bought: a lite grant holds
+        // «bought N» and is blocked when the metered usage reaches it, so a
+        // customer who pays for more must see N rise — and a grant the meter
+        // closed on `quota` must reopen. Without this the payment only moved
+        // `subscriptions.limit_bytes` and the grant stayed cut off.
+        match self.db.peers().sync_quota_grants(*sub_id, bytes).await {
+            Ok(rows) if rows.is_empty() => {}
+            Ok(rows) => {
+                let mut mem = self.memory.write().await;
+                for renewed in rows {
+                    if renewed.revived {
+                        info!(
+                            "top-up: quota grant of {} reopened on env {} (+{} bytes)",
+                            sub_id, renewed.row.env, new_limit
+                        );
+                    }
+                    mem.peers_state.access.insert(*sub_id, renewed.row);
+                }
+            }
+            Err(e) => error!(
+                "top-up: cannot move quota grants of {} onto {} bytes: {}",
+                sub_id, new_limit, e
+            ),
+        }
+
         Ok(Status::Updated(*sub_id))
     }
 
