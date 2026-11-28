@@ -282,6 +282,27 @@ impl PgShare {
         Ok(affected > 0)
     }
 
+    /// Revokes every live token of a subscription and answers how many it hit.
+    ///
+    /// Called when the subscription is deleted. The admin delete used to leave
+    /// them behind: the link 404s only because the subscription leaves the
+    /// cache, so restoring the subscription silently brought every shared link
+    /// back to life — a blocked customer's friends kept their configs.
+    pub async fn revoke_by_subscription(&self, subscription_id: &uuid::Uuid) -> Result<u64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let affected = client
+            .execute(
+                "UPDATE share_tokens SET revoked_at = now()
+                  WHERE subscription_id = $1 AND revoked_at IS NULL",
+                &[subscription_id],
+            )
+            .await?;
+
+        Ok(affected)
+    }
+
     /// Bookkeeping for /v1/config fetches by token. Best-effort: callers
     /// spawn it and only log failures.
     pub async fn touch_last_used(&self, token: &str) -> Result<()> {

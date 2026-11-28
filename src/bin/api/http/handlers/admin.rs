@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use tracing::error;
+use tracing::{error, info};
 use warp::http::StatusCode;
 use warp::Reply;
 
@@ -1111,6 +1111,22 @@ where
                 env, subscription_id, e
             );
         }
+    }
+
+    // Share links are a credential of the subscription, not of a connection:
+    // the admin delete revokes the conns, but a live `share_tokens` row would
+    // start serving again the moment the subscription is restored (the link
+    // only 404s because the sub leaves the cache). Revoke them with it.
+    match memory.db.share().revoke_by_subscription(&subscription_id).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            "Deleted subscription {}: revoked {} share token(s)",
+            subscription_id, n
+        ),
+        Err(e) => error!(
+            "Failed to revoke share tokens of subscription {}: {:?}",
+            subscription_id, e
+        ),
     }
 
     {
