@@ -1064,18 +1064,18 @@ impl PgPeers {
                 continue;
             }
 
-            // Traffic is summed lifetime, like `over_quota_grants` does: a
-            // revived quota row must not be spent already, or the next tick
-            // would revoke it again.
+            // Traffic is summed lifetime across every env, like
+            // `over_quota_grants` does: a revived quota row must not be spent
+            // already, or the next tick would revoke it again.
             let used = if !was_live && revoked_reason.as_deref() == Some(crate::peers::REVOKE_QUOTA)
             {
                 tx.query_one(
                     r#"
                     SELECT COALESCE(SUM(uplink_bytes + downlink_bytes), 0)::BIGINT AS used
                       FROM subscription_traffic
-                     WHERE subscription_id = $1 AND env = $2 AND period = 'day'
+                     WHERE subscription_id = $1 AND period = 'day'
                     "#,
-                    &[&subscription_id, &env_raw],
+                    &[&subscription_id],
                 )
                 .await?
                 .get("used")
@@ -2062,8 +2062,13 @@ impl PgPeers {
     }
 
     /// Live grants whose traffic limit is already reached. The aggregate is the
-    /// same one `used_bytes` reports (daily rows), so a peer tunnel is cut at
+    /// same one `used_bytes_all` reports (daily rows), so a peer tunnel is cut at
     /// exactly the number the client was shown.
+    ///
+    /// The sum spans EVERY env on purpose. A volume grant is one package for the
+    /// whole subscription: a Super Duper buyer whose client still runs the old
+    /// v1 connections burns the package through `dev`, not through the grant's
+    /// own env, and a per-env sum would never see it.
     pub async fn over_quota_grants(&self) -> Result<Vec<(Uuid, Env)>> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
@@ -2079,7 +2084,6 @@ impl PgPeers {
                         SELECT SUM(t.uplink_bytes + t.downlink_bytes)
                           FROM subscription_traffic t
                          WHERE t.subscription_id = g.subscription_id
-                           AND t.env = g.env
                            AND t.period = 'day'
                        ), 0) >= g.traffic_limit
                 "#,
@@ -2102,6 +2106,44 @@ impl PgPeers {
     // --------------------------------------------------------------- traffic
     /// Lifetime traffic of the subscription in one env (daily rows only;
     /// monthly rows are a separate aggregate and would double count).
+    /// Lifetime traffic of the subscription across every env (daily rows only).
+    ///
+    /// This is the number a volume grant meters: one package covers the whole
+    /// subscription, so traffic burned through a v1 connection in `dev` spends
+    /// the same quota as a peer on the grant's own shard.
+    pub async fn used_bytes_all(&self, subscription_id: Uuid) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_one(
+                r#"
+                SELECT COALESCE(SUM(uplink_bytes + downlink_bytes), 0)::BIGINT AS used
+                FROM subscription_traffic
+                WHERE subscription_id = $1 AND period = 'day'
+                "#,
+                &[&subscription_id],
+            )
+            .await?;
+
+        Ok(row.get("used"))
+    }
+
+    /// Bytes that count against a grant: the subscription-wide total when the
+    /// grant is metered (a volume package), its own env otherwise.
+    pub async fn used_bytes_for(
+        &self,
+        subscription_id: Uuid,
+        env: &Env,
+        metered: bool,
+    ) -> Result<i64> {
+        if metered {
+            self.used_bytes_all(subscription_id).await
+        } else {
+            self.used_bytes(subscription_id, env).await
+        }
+    }
+
     pub async fn used_bytes(&self, subscription_id: Uuid, env: &Env) -> Result<i64> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;

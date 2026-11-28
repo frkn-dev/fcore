@@ -63,10 +63,11 @@ impl PgTraffic {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
 
-        // Only count traffic for connections that are still live — deleted
-        // connections (e.g. exhausted and soft-deleted) keep receiving metric
-        // reports from nodes that don't know about the deletion, which would
-        // make used_bytes drift above the limit forever and confuse the UI.
+        // Every persisted row counts, including those of deleted connections:
+        // the bytes were really burned. Filtering deleted connections out made
+        // the meter drop back to zero the moment a subscription was cut for
+        // exhausting its package — the customer then created a fresh connection
+        // and got the whole package again, for free.
         let row = client
             .query_one(
                 r#"
@@ -77,7 +78,6 @@ impl PgTraffic {
                     SELECT uplink_bytes AS uplink, downlink_bytes AS downlink
                     FROM connection_traffic
                     WHERE subscription_id = $1 AND period = 'day'
-                      AND connection_id IN (SELECT id FROM connections WHERE NOT is_deleted)
                     UNION ALL
                     SELECT uplink_bytes, downlink_bytes
                     FROM peer_traffic

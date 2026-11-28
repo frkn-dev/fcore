@@ -27,7 +27,7 @@ use crate::peers::alloc;
 use crate::peers::prepare::{self, Batch, Decision, PoolTarget};
 use crate::peers::{self, Grant, Limits, PeerProto, Refusal};
 use crate::postgres::peers::{AccessRow, Inserted, PeerRow};
-use crate::sync::tasks::{SyncOp, DELETE_REASON_GRANT_CHANGED};
+use crate::sync::tasks::{SyncOp, DELETE_REASON_GRANT_CHANGED, DELETE_REASON_TRAFFIC_EXHAUSTED};
 use crate::sync::MemSync;
 
 const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -1646,10 +1646,13 @@ where
     let grant = grant.expect("checked above");
 
     if let Some(limit) = grant.traffic_limit {
-        match db.used_bytes(req.subscription_id, &env).await {
+        // The whole subscription, not this env: a volume package is spent by
+        // any plane the customer uses, so a v1 tunnel in `dev` must block a new
+        // peer on the shard exactly like a peer would.
+        match db.used_bytes_all(req.subscription_id).await {
             Ok(used) if used >= limit => return refusal_reply(Refusal::QuotaExhausted),
             Ok(_) => {}
-            Err(e) => return db_error("used_bytes", e),
+            Err(e) => return db_error("used_bytes_all", e),
         }
     }
 
@@ -2043,13 +2046,15 @@ where
 
         if let Some(grant) = grants_as_grant.iter().find(|grant| &grant.env == env) {
             if let Some(limit) = grant.traffic_limit {
-                match db.used_bytes(req.subscription_id, env).await {
+                // Subscription-wide, like the create check and `over_quota_grants`:
+                // one package, whichever plane the customer burns it through.
+                match db.used_bytes_all(req.subscription_id).await {
                     Ok(used) if used >= limit => {
                         quota_spent.insert(env.clone());
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        tracing::error!("peers: prepare used_bytes for {} failed: {}", env, e);
+                        tracing::error!("peers: prepare used_bytes_all for {} failed: {}", env, e);
                         env_errors.insert(env.clone(), "db");
                     }
                 }
@@ -2474,7 +2479,7 @@ where
     let mut access = Vec::with_capacity(grants.len());
     for grant in &grants {
         let used = db
-            .used_bytes(subscription_id, &grant.env)
+            .used_bytes_for(subscription_id, &grant.env, grant.traffic_limit.is_some())
             .await
             .unwrap_or(0);
         access.push(access_view(grant, used));
@@ -2529,7 +2534,7 @@ where
     let mut access = Vec::with_capacity(grants.len());
     for grant in &grants {
         let used = db
-            .used_bytes(subscription_id, &grant.env)
+            .used_bytes_for(subscription_id, &grant.env, grant.traffic_limit.is_some())
             .await
             .unwrap_or(0);
         access.push(access_view(grant, used));
@@ -2624,7 +2629,7 @@ where
                     );
                 }
                 let used_bytes = db
-                    .used_bytes(req.subscription_id, &row.env)
+                    .used_bytes_for(req.subscription_id, &row.env, row.traffic_limit.is_some())
                     .await
                     .unwrap_or(0);
                 memory
@@ -2675,7 +2680,7 @@ where
         .await
     {
         Ok(row) => {
-            let used = db.used_bytes(req.subscription_id, &env).await.unwrap_or(0);
+            let used = db.used_bytes_for(req.subscription_id, &env, req.traffic_limit.is_some()).await.unwrap_or(0);
             memory
                 .memory
                 .write()
@@ -2812,33 +2817,48 @@ where
     // alive until their own term is what a refunded customer would exploit. The
     // subscription's own env is skipped — it is a self-hosted server, not
     // something we granted.
+    // A spent quota is a subscription-wide decision: the package is one, so
+    // every plane that spends it goes down together — a buyer whose client
+    // still runs the old v1 connections must not keep surfing after the
+    // package is gone just because the grant lived on another env.
+    // Other reasons stay env-scoped.
+    let quota_exhausted = reason == crate::peers::REVOKE_QUOTA;
     let conns: Vec<(Uuid, C)> = {
         let mem = memory.memory.read().await;
         let scope_env = mem
             .subscriptions
             .find_by_id(&subscription_id)
             .and_then(|sub| sub.scope_env().cloned());
-        if scope_env.as_ref() == Some(env) {
-            Vec::new()
-        } else {
-            mem.connections
-                .get_by_subscription_id(&subscription_id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(_, conn)| !conn.get_deleted() && conn.get_env() == *env)
-                .collect()
-        }
+        // Envs still covered by another live grant (a subscription may hold
+        // Standard and Super Duper at once): their tunnels are paid for by
+        // another package and must survive this one running out.
+        let other_granted: Vec<Env> = mem
+            .peers_state
+            .access
+            .of_sub(&subscription_id)
+            .into_iter()
+            .map(|row| row.env.clone())
+            .collect();
+        mem.connections
+            .get_by_subscription_id(&subscription_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, conn)| !conn.get_deleted())
+            .filter(|(_, conn)| quota_exhausted || conn.get_env() == *env)
+            // The subscription's own env is a self-hosted server, not something
+            // we granted: it is never cut.
+            .filter(|(_, conn)| Some(conn.get_env()) != scope_env)
+            .filter(|(_, conn)| !quota_exhausted || !other_granted.contains(&conn.get_env()))
+            .collect()
     };
     let mut conns_revoked = 0usize;
     for (conn_id, conn) in conns {
-        match SyncOp::delete_connection(
-            memory,
-            &conn_id,
-            &conn.into(),
-            Some(DELETE_REASON_GRANT_CHANGED),
-        )
-        .await
-        {
+        let why = if quota_exhausted {
+            DELETE_REASON_TRAFFIC_EXHAUSTED
+        } else {
+            DELETE_REASON_GRANT_CHANGED
+        };
+        match SyncOp::delete_connection(memory, &conn_id, &conn.into(), Some(why)).await {
             Ok(_) => conns_revoked += 1,
             Err(e) => tracing::error!(
                 "revoke_env_access: cannot delete connection {}: {:?}",
@@ -3012,7 +3032,7 @@ where
         let used = memory
             .db
             .peers()
-            .used_bytes(subscription_id, &grant.env)
+            .used_bytes_for(subscription_id, &grant.env, grant.traffic_limit.is_some())
             .await
             .unwrap_or(0);
         used_by_env.insert(grant.env.to_string(), used);
@@ -3223,7 +3243,7 @@ where
             let used = memory
                 .db
                 .peers()
-                .used_bytes(subscription_id, &grant.env)
+                .used_bytes_for(subscription_id, &grant.env, grant.traffic_limit.is_some())
                 .await
                 .unwrap_or(0);
             (
