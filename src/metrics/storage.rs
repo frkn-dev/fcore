@@ -626,6 +626,14 @@ impl MetricStorage {
     /// [`ONLINE_PEER_FRESH_MS`] count. Otherwise the number would only grow as
     /// devices come and go.
     ///
+    /// Hysteria2 and MTProto connections are published with a constant `0` here:
+    /// the node reads their stats from the xray stats service, which does not
+    /// know those protocols (they are served by separate processes and are not
+    /// metered at all — see `ProtoTag::is_metered`). Counting those zeros would
+    /// turn "we cannot measure this protocol" into "nobody is connected", which
+    /// is exactly the false alarm the caller wants to avoid, so their series are
+    /// skipped.
+    ///
     /// `None` means the node reported no such series at all — the caller decides
     /// whether to fall back, and must not read it as "zero connections".
     pub fn node_online_peers(&self, node_id: &uuid::Uuid) -> Option<f64> {
@@ -644,6 +652,12 @@ impl MetricStorage {
             };
             if meta.value().0 != "user.traffic.online" {
                 continue;
+            }
+            if let Some(proto) = meta.value().1.get("proto") {
+                let p = proto.to_ascii_lowercase();
+                if p == "hysteria2" || p == "mtproto" {
+                    continue;
+                }
             }
             seen += 1;
             let Some(last) = entry.value().back() else {
@@ -1040,6 +1054,51 @@ mod tests {
             .expect("tunnels reported");
         assert_eq!(counts.total, 2, "two tunnels, not four series");
         assert_eq!(counts.active, 1, "only p1 moved bytes");
+    }
+
+    /// Hysteria2 and MTProto publish `user.traffic.online` as a constant zero
+    /// (xray does not serve them), so a node whose customers are all on h2 would
+    /// otherwise report "nobody connected" — the exact false alarm the operator
+    /// panel must not raise.
+    #[test]
+    fn node_online_peers_skips_protocols_without_handshake_stats() {
+        let storage = MetricStorage::new(1000, 3600);
+        let node_id = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let mut h2 = BTreeMap::new();
+        h2.insert("conn_id".to_string(), "h2-1".to_string());
+        h2.insert("proto".to_string(), "Hysteria2".to_string());
+        storage.insert_envelope(MetricEnvelope {
+            node_id,
+            name: "user.traffic.online".to_string(),
+            value: 0.0,
+            timestamp: now,
+            tags: h2,
+        });
+
+        assert_eq!(
+            storage.node_online_peers(&node_id),
+            None,
+            "hysteria2 series must not read as zero online peers"
+        );
+
+        let mut awg = BTreeMap::new();
+        awg.insert("conn_id".to_string(), "awg-1".to_string());
+        awg.insert("proto".to_string(), "amneziawg".to_string());
+        storage.insert_envelope(MetricEnvelope {
+            node_id,
+            name: "user.traffic.online".to_string(),
+            value: 1.0,
+            timestamp: now,
+            tags: awg,
+        });
+
+        assert_eq!(
+            storage.node_online_peers(&node_id),
+            Some(1.0),
+            "a measurable protocol still counts next to an unmeasurable one"
+        );
     }
 
     /// A series with neither identity tag cannot be attributed to a tunnel, and
