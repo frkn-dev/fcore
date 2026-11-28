@@ -1075,10 +1075,20 @@ impl PgPeers {
                       FROM subscription_traffic t
                      WHERE t.subscription_id = $1
                        AND t.period = 'day'
-                       AND t.bucket >= (SELECT min(a.created_at)
-                                          FROM subscription_access a
-                                         WHERE a.subscription_id = $1
-                                           AND a.plan = 'lite')
+                       AND t.bucket >= CASE
+                             WHEN (SELECT s.plan_kind::text FROM subscriptions s
+                                    WHERE s.id = $1) = 'lite'
+                               THEN 'epoch'::timestamptz
+                             ELSE (SELECT max(a.created_at)
+                                     FROM subscription_access a
+                                    WHERE a.subscription_id = $1
+                                      AND a.plan = 'lite')
+                           END
+                       AND t.env NOT IN (
+                             SELECT u.env FROM subscription_access u
+                              WHERE u.subscription_id = $1
+                                AND u.revoked_at IS NULL
+                                AND u.traffic_limit IS NULL)
                     "#,
                     &[&subscription_id],
                 )
@@ -2085,18 +2095,28 @@ impl PgPeers {
                   FROM subscription_access g
                  WHERE g.revoked_at IS NULL
                    AND g.traffic_limit IS NOT NULL
-                   -- Same window as `used_bytes_all`: from the first lite
-                   -- purchase, so a long unlimited history never counts
-                   -- against a freshly bought package.
+                   -- Same window and the same exclusions as `used_bytes_all`:
+                   -- from the first lite purchase, and never the envs the
+                   -- subscription already holds on an unlimited grant.
                    AND COALESCE((
                         SELECT SUM(t.uplink_bytes + t.downlink_bytes)
                           FROM subscription_traffic t
                          WHERE t.subscription_id = g.subscription_id
                            AND t.period = 'day'
-                           AND t.bucket >= (SELECT min(a.created_at)
-                                              FROM subscription_access a
-                                             WHERE a.subscription_id = g.subscription_id
-                                               AND a.plan = 'lite')
+                           AND t.bucket >= CASE
+                                 WHEN (SELECT s.plan_kind::text FROM subscriptions s
+                                        WHERE s.id = g.subscription_id) = 'lite'
+                                   THEN 'epoch'::timestamptz
+                                 ELSE (SELECT max(a.created_at)
+                                         FROM subscription_access a
+                                        WHERE a.subscription_id = g.subscription_id
+                                          AND a.plan = 'lite')
+                               END
+                           AND t.env NOT IN (
+                                 SELECT u.env FROM subscription_access u
+                                  WHERE u.subscription_id = g.subscription_id
+                                    AND u.revoked_at IS NULL
+                                    AND u.traffic_limit IS NULL)
                        ), 0) >= g.traffic_limit
                 "#,
                 &[],
@@ -2118,17 +2138,25 @@ impl PgPeers {
     // --------------------------------------------------------------- traffic
     /// Lifetime traffic of the subscription in one env (daily rows only;
     /// monthly rows are a separate aggregate and would double count).
-    /// Traffic that counts against the subscription's traffic package: every
-    /// env (one package covers the whole subscription, so a v1 connection in
-    /// `dev` spends it exactly like a peer on the grant's own shard), counted
-    /// **from the moment the package was bought**.
+    /// Traffic that counts against the subscription's traffic package.
     ///
-    /// The baseline matters: a long-lived Standard subscriber who buys a 10 GiB
-    /// package has years of unlimited history behind them, and charging that
-    /// history to a fresh package revoked it within one sweep. `created_at` of
-    /// the lite grant is that baseline — it survives top-ups (the row is
-    /// updated in place, so the meter keeps running from the first purchase)
-    /// and a subscription without a lite grant falls back to its lifetime.
+    /// One package covers the whole subscription, so a v1 connection in `dev`
+    /// spends it exactly like a peer on the grant's own shard — that is the
+    /// leak this meter exists for.
+    ///
+    /// Two exceptions, both paid for separately and both therefore not charged
+    /// to the package:
+    ///
+    /// * **Envs held by an unmetered grant.** A subscriber who also owns
+    ///   Standard (`traffic_limit IS NULL`, unlimited by the month) surfs
+    ///   through those shards for free: burning their Super Duper package with
+    ///   Standard traffic would charge them twice.
+    /// * **Anything before the package was bought.** A long-lived Standard
+    ///   subscriber carries years of unlimited history; charging it to a fresh
+    ///   10 GiB package revoked the order within one sweep. `min(created_at)`
+    ///   of the lite grants is that baseline, and it survives top-ups (the row
+    ///   is updated in place), so the meter keeps running from the first
+    ///   purchase. No lite grant at all falls back to the lifetime total.
     pub async fn used_bytes_all(&self, subscription_id: Uuid) -> Result<i64> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
@@ -2140,10 +2168,26 @@ impl PgPeers {
                   FROM subscription_traffic t
                  WHERE t.subscription_id = $1
                    AND t.period = 'day'
-                   AND t.bucket >= COALESCE(
-                         (SELECT min(a.created_at) FROM subscription_access a
-                           WHERE a.subscription_id = $1 AND a.plan = 'lite'),
-                         'epoch'::timestamptz)
+                   -- Baseline: a traffic-only subscription has always been
+                   -- metered, so its whole history counts; a time plan that
+                   -- bought a package on top only counts from that purchase.
+                   -- `max`, not `min`: an exhausted grant is revoked, and the
+                   -- next purchase inserts a NEW row — the current package
+                   -- starts at that row, so its meter starts at zero again.
+                   AND t.bucket >= CASE
+                         WHEN (SELECT s.plan_kind::text FROM subscriptions s
+                                WHERE s.id = $1) = 'lite'
+                           THEN 'epoch'::timestamptz
+                         ELSE COALESCE(
+                                (SELECT max(a.created_at) FROM subscription_access a
+                                  WHERE a.subscription_id = $1 AND a.plan = 'lite'),
+                                'epoch'::timestamptz)
+                       END
+                   AND t.env NOT IN (
+                         SELECT a.env FROM subscription_access a
+                          WHERE a.subscription_id = $1
+                            AND a.revoked_at IS NULL
+                            AND a.traffic_limit IS NULL)
                 "#,
                 &[&subscription_id],
             )
