@@ -1,6 +1,39 @@
 # HUMANS.md
 
 ## Current
+- **28.11.2026 — карточки h2/vless на тестовом шарде `9999`, найдены два бага в минте кредов.**
+  На `cz2` (= `85.137.165.132`, тот же хост, что selfhosted `sape-p01-cz01`) поднят второй набор
+  инстансов рядом с существующим: `hysteria-9999` (UDP 8444, plain, файловый серт из ACME-каталога
+  selfhosted-ноды), `xray-9999` (VLESS+xhttp+TLS на TCP 9443, api 127.0.0.1:23457), `fnode-9999`
+  (`/opt/fnode-9999`, env `9999`, pool `cz`). Штатный `fnode`/`hysteria2`/selfhosted-грант не тронуты.
+  Бинарь ноды пришлось собрать заново: прод-бинарь собран без фичи `xray`, поэтому инбаунд
+  `vless_xhttp_cdn` не объявлялся (`--bin node --features xray,wireguard,amnezia-wg`).
+  **Баг 1 (починен, не выкачен):** `ensure_granted_creds` публиковал любой минтнутый кред в
+  `Topic::Auth`. Auth-сервис читает оттуда hysteria2-токены, а fnode в него не подписан — uuid для
+  vless не доезжал до xray, карточка была мёртвой. Доказано `xray api inboundusercount`: до фикса
+  в инбаунде ровно 1 юзер (статическая заглушка из конфига), после ручного `adu` дайл поднялся.
+  Теперь топик выбирается как в v1: токен → `Auth`, остальное → env-стрим.
+  **Баг 2 (починен, не выкачен):** схема padding не сходилась. Нода объявляет плоские
+  `xPaddingHeader/Key/Bytes/ObfsMode/Placement/Method` в `xhttpSettings.extra`, api в
+  `vless_xhttp_cdn_payload` искал выдуманный `extra.padding{header,key,bytes}` и отдавал пустоту,
+  клиент собирал `extra.padding` — форма, которой xray не понимает. Теперь api отдаёт `extra`
+  **как есть** (`payload.extra`), клиент копирует его в `xhttpSettings.extra` без переименований,
+  а share-ссылка несёт его параметром `extra=` (JSON). Проверено на `cz2` с включённым padding:
+  тот же payload → туннель (`2a11:3b80:1::40e9`), клиент без `extra` → дроп (контроль).
+  Фикстура теста карточки — реальный `stream_settings` ноды `wl` из прод-базы (7 ключей совпадают
+  байт в байт). Тесты `cargo test --bin api` → **371 ok**.
+  **Выкачено 28.11 23:11 MSK:** api **0.7.63** на проде (`sha256 5f98dbe2…`, 21 368 720 Б,
+  `/healthcheck` → `Ok (v0.7.63)`, `NRestarts 0`), бэкап `api.bak-0.7.61-20261128-231054`.
+  Приёмка: `9999:cz:vless_xhttp_cdn` в `/v1/locations` отдаёт `extra` (7 ключей), `padding` нет;
+  `9999:cz:hysteria2` без изменений. iOS 4.8.14 (192) с фиксом собран и стоит на телефоне.
+  **Чистка v1:** удалено 9 464 мёртвых `connections` (`dev`: hysteria2/vless_tcp/vless_grpc/xhttp/vmess,
+  `ru`: те же + wireguard; последний трафик 01.10 и 19.10, h2 и xhttp — 0 байт за всё время).
+  Живой v1-плоскости не тронуто: `dev` amnezia_wg_mobile 1584 / amnezia_wg 1406 / wireguard 1122,
+  `wl` vless_xhttp_cdn 1344; всего 5769 коннектов у 1380 подписок. Бэкап
+  `/tmp/conn-cleanup-20261128.csv` на api-хосте.
+  **Отдельно:** секция `[lite.enabled_conns]` в `/opt/api/config.toml` — не то имя, поле живёт в
+  `[service]`. serde её молча игнорировал с самого появления, lite-подписки получали полный
+  классический набор. Не правил — ждёт решения.
 - **28.11.2026 — активация ключа в приложении и гард для prune v1.**
   Активация в приложении шла на `/key/activate` без `Origin` → `ActivationFlow::Legacy` → гранта нет,
   новые юзеры из приложения оставались на v1. Переведено на `/v1/activate` (роут жёстко Peers,

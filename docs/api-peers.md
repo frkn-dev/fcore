@@ -288,6 +288,35 @@ curl -s https://api.frkn.org/status | jq '.response[] | {hostname, env, env_titl
 «ничего не обслуживаем». Срезать грант в такой момент значит отнять права у платящего, поэтому
 запрос проходит как есть.
 
+### Payload client_config-карточки
+
+Прокси-протоколы (`hysteria2`, `vless_xhttp_cdn`) конфиг собирает **клиент** из `nodes[].payload`,
+поэтому payload обязан нести ровно то, что нода реально принимает.
+
+`vless_xhttp_cdn`:
+
+```json
+{ "uuid": "…", "transport": "xhttp", "path": "/downloads",
+  "host": "bs.frkn.org", "sni": "bs.frkn.org", "mode": "packet-up",
+  "alpn": ["h2"],
+  "extra": { "xPaddingObfsMode": true, "xPaddingPlacement": "queryInHeader",
+             "xPaddingHeader": "X-Cache", "xPaddingKey": "_dc",
+             "xPaddingMethod": "tokenish", "xPaddingBytes": "100-1000" } }
+```
+
+`extra` — блок xHTTP-настроек ноды (`xhttpSettings.extra`) и передаётся **как есть**, без
+переименования полей: его исполняет нода, и клиент, воспроизведший только часть (или положивший
+его во вложенный `padding`), получает дроп ещё до проверки uuid. Пустой/отсутствующий `extra`
+в payload не попадает. `host`/`sni` — имя из `tlsSettings.serverName`; адрес ноды остаётся
+`endpoint` карточки.
+
+`hysteria2`: `{auth, server, port, sni, insecure, obfs: {type, password} | null}` — `obfs`
+разворачивается клиентом в UDP-маску salamander.
+
+Топик минтнутого креденшла выбирается по протоколу: `hysteria2` → `Topic::Auth` (его читает
+auth-сервис), остальные прокси — env-стрим шарда, который слушает fnode. Публикация любого
+прокси-креда только в `Auth` оставляет uuid незарегистрированным в xray.
+
 ## Админский провижининг шардов
 
 Шард объявляется **конфигом** (применяется при старте) либо ручкой, без SQL:

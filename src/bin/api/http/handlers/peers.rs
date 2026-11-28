@@ -744,6 +744,16 @@ async fn ensure_granted_creds<N, C, S>(
 
         let conn: Connection = Connection::new(&env, Some(*subscription_id), proto, None);
         let conn_id = Uuid::new_v4();
+        // hysteria2 authenticates against the auth service, so its token has to
+        // travel on `Topic::Auth`. Every other proxy protocol is enforced by the
+        // node itself, which only subscribes to its env stream: publishing a
+        // vless credential to Auth alone left the uuid unregistered in xray and
+        // the card dead on arrival.
+        let topic: fcore::Topic = if tag == fcore::Tag::Hysteria2 {
+            fcore::Topic::Auth
+        } else {
+            env.clone().into()
+        };
         // Same shape the v1 path publishes: a `Vec<Message>`. The auth service
         // deserializes exactly that, and a bare slice fails its `CheckBytes`
         // with an `OutOfBounds` root — the token then never reaches auth memory
@@ -770,11 +780,13 @@ async fn ensure_granted_creds<N, C, S>(
         .await
         {
             Ok(_) => {
-                // Token connections are broadcast on the auth topic: nodes read
-                // their credentials from there, not from the env stream.
+                // Token connections (hysteria2) are broadcast on the auth topic:
+                // the auth service is what validates them. Node-enforced
+                // protocols (vless) must go to the env stream the node
+                // subscribes to, or the credential never reaches xray.
                 let _ = memory
                     .publisher
-                    .send_binary(&fcore::Topic::Auth, bytes.as_ref())
+                    .send_binary(&topic, bytes.as_ref())
                     .await;
 
                 tracing::info!(
@@ -798,7 +810,8 @@ async fn ensure_granted_creds<N, C, S>(
 /// node announces: an inbound without the xHTTP path and the CDN host it
 /// terminates TLS for cannot produce a config, so it produces no card.
 ///
-/// The announcement (`xraySettings.inbounds[]` on the node):
+/// The announcement (`xraySettings.inbounds[]` on the node) is xray's own
+/// schema, verbatim:
 ///
 /// ```json
 /// "streamSettings": {
@@ -806,15 +819,26 @@ async fn ensure_granted_creds<N, C, S>(
 ///   "xhttpSettings": {
 ///     "path": "/downloads",
 ///     "mode": "packet-up",
-///     "extra": { "padding": { "header": "X-Cache", "key": "_dc", "bytes": "100-1000" } }
+///     "extra": {
+///       "xPaddingObfsMode": true, "xPaddingPlacement": "queryInHeader",
+///       "xPaddingHeader": "X-Cache", "xPaddingKey": "_dc",
+///       "xPaddingMethod": "tokenish", "xPaddingBytes": "100-1000"
+///     }
 ///   },
 ///   "tlsSettings": { "serverName": "bs.frkn.org", "alpn": ["h2"], "certificates": [...] }
 /// }
 /// ```
 ///
 /// `host` and `sni` are the announced TLS name (the CDN edge the client dials;
-/// the node's own address stays the card `endpoint`), `padding` is passed
-/// through verbatim from `extra.padding` only when it carries all three fields.
+/// the node's own address stays the card `endpoint`).
+///
+/// `extra` is forwarded **verbatim**. It is the transport's own knob bag, and
+/// the node is the side that enforces it: an inbound padded with
+/// `xPaddingObfsMode` drops a client that sends plain requests, so the client
+/// has to reproduce the block byte for byte. Re-modelling it here (an earlier
+/// build translated it into `extra.padding{header,key,bytes}`) both lost the
+/// placement/method knobs and produced a shape xray does not read, which made
+/// every card of a padded pool dead on arrival.
 fn vless_xhttp_cdn_payload(
     inbound: &fcore::Inbound,
     uuid: &Uuid,
@@ -850,17 +874,15 @@ fn vless_xhttp_cdn_payload(
     if let Some(alpn) = tls.alpn.as_ref().filter(|alpn| !alpn.is_empty()) {
         payload.insert("alpn".to_string(), serde_json::json!(alpn));
     }
-    let padding = xhttp
+    // The transport's knob bag, verbatim: the node enforces it, so the client
+    // must send exactly what the node was configured with.
+    if let Some(extra) = xhttp
         .extra
         .as_ref()
-        .and_then(|extra| extra.get("padding"))
-        .filter(|padding| {
-            ["header", "key", "bytes"]
-                .iter()
-                .all(|field| padding.get(*field).is_some_and(|value| value.is_string()))
-        });
-    if let Some(padding) = padding {
-        payload.insert("padding".to_string(), padding.clone());
+        .and_then(|extra| extra.as_object())
+        .filter(|extra| !extra.is_empty())
+    {
+        payload.insert("extra".to_string(), serde_json::Value::Object(extra.clone()));
     }
     Some(serde_json::Value::Object(payload))
 }
@@ -4234,7 +4256,21 @@ mod tests {
     const XHTTP_HOST: &str = "bs.frkn.org";
 
     /// `streamSettings` of a `vless_xhttp_cdn` inbound as the node announces
-    /// it: xHTTP over plain TLS behind the CDN, padding in `extra.padding`.
+    /// it: xHTTP over plain TLS behind the CDN, padding in the flat `extra`
+    /// block xray itself reads (the shape `/opt/xray-cdn/xray-config.json`
+    /// carries in production).
+    fn xhttp_extra() -> serde_json::Value {
+        serde_json::json!({
+            "uplinkHTTPMethod": "GET",
+            "xPaddingObfsMode": true,
+            "xPaddingPlacement": "queryInHeader",
+            "xPaddingHeader": "X-Cache",
+            "xPaddingKey": "_dc",
+            "xPaddingMethod": "tokenish",
+            "xPaddingBytes": "100-1000"
+        })
+    }
+
     fn xhttp_stream(path: &str, host: Option<&str>) -> serde_json::Value {
         let mut tls = serde_json::json!({ "certificates": [] });
         if let Some(host) = host {
@@ -4246,9 +4282,7 @@ mod tests {
             "xhttpSettings": {
                 "path": path,
                 "mode": "packet-up",
-                "extra": {
-                    "padding": { "header": "X-Cache", "key": "_dc", "bytes": "100-1000" }
-                }
+                "extra": xhttp_extra()
             },
             "tlsSettings": tls
         })
@@ -4312,11 +4346,42 @@ mod tests {
                         "sni": XHTTP_HOST,
                         "mode": "packet-up",
                         "alpn": ["h2"],
-                        "padding": { "header": "X-Cache", "key": "_dc", "bytes": "100-1000" }
+                        "extra": xhttp_extra()
                     }
                 }]
             })
         );
+    }
+
+    /// A pool that announces no `extra` (a plain xhttp inbound) must produce a
+    /// card without one: an empty object would be forwarded into xray as a
+    /// transport block the node never asked for.
+    #[test]
+    fn vless_xhttp_cdn_card_without_extra_has_no_extra_key() {
+        let env = Env::from_str("0001").unwrap();
+        let mut stream = xhttp_stream("/downloads", Some(XHTTP_HOST));
+        stream["xhttpSettings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extra");
+        let nodes = storage(vec![node_with(
+            "0001",
+            "prem",
+            vless_inbound(443, stream),
+        )]);
+        let creds = creds_with(&env, Tag::VlessXhttpCdn, SUB_TOKEN);
+        let cards = cards_for_grants(
+            &nodes,
+            &[grant(env, vec![Tag::VlessXhttpCdn])],
+            &creds,
+        );
+        assert_eq!(cards.len(), 1);
+        let card = serde_json::to_value(&cards[0]).unwrap();
+        let payload = &card["nodes"][0]["payload"];
+        assert!(payload.get("extra").is_none(), "payload: {payload}");
+        // The rest of the contract still holds.
+        assert_eq!(payload["path"], "/downloads");
+        assert_eq!(payload["host"], XHTTP_HOST);
     }
 
     /// The uuid is the v1 VLESS credential the subscription already holds:
