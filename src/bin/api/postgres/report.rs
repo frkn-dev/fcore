@@ -1055,7 +1055,7 @@ impl PgReport {
                    -- (его видно в дашборде), но канал больше не дёргает.
                    AND coalesce(
                          substring(delivery_error from 'attempt #([0-9]+)')::int, 0
-                       ) < $2
+                       )::bigint < $2
                  ORDER BY created_at
                  LIMIT $1
                 "#,
