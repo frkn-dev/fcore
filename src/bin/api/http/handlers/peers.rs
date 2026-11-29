@@ -2564,6 +2564,21 @@ where
     json_reply(200, "ok", serde_json::json!({ "access": access }))
 }
 
+/// Whether a grant request carries a bound the api can enforce by itself.
+///
+/// An unbounded row is a permanent free tunnel: `expire_grants` skips
+/// `expires_at IS NULL` on purpose (that is how volume packs work) and
+/// `grant_is_active` reads a missing limit as unlimited. Self-hosted install
+/// tokens are the one legitimate exception — the customer runs his own node, so
+/// there is no package that can run out.
+fn grant_is_bounded(
+    source: &str,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    traffic_limit: Option<i64>,
+) -> bool {
+    source == "install" || expires_at.is_some() || traffic_limit.is_some()
+}
+
 /// POST /v1/access (service token): grants the rights the payer bought.
 pub async fn post_access_handler<N, C, S>(
     req: AccessUpsertRequest,
@@ -2612,6 +2627,21 @@ where
 
     let db = memory.db.peers();
     let source = req.source.clone().unwrap_or_else(|| "manual".to_string());
+
+    // A grant must be bounded by something the api can enforce on its own: a
+    // term, or a traffic limit — see `grant_is_bounded`. Before this check a
+    // request with neither produced a permanent free tunnel (three such rows
+    // were live in prod: two on a numbered shard, one on a premium env).
+    if !grant_is_bounded(&source, req.expires_at, req.traffic_limit) {
+        return json_reply(
+            400,
+            "grant needs a term or a traffic limit",
+            serde_json::json!({
+                "error": "grant_unbounded",
+                "hint": "pass expires_at (a time plan) or traffic_limit (a volume pack); only source=install may be unbounded",
+            }),
+        );
+    }
 
     // Assignment mode: the payer does not pick a shard, the api does. The
     // shard is sticky per plan, and a full house is reported, never refused:
@@ -4576,5 +4606,22 @@ mod tests {
             serde_json::to_value(CardKind::ClientConfig).unwrap(),
             "client_config"
         );
+    }
+
+    /// A grant with neither a term nor a traffic limit is a permanent free
+    /// tunnel: `expire_grants` skips a missing `expires_at` (that is how volume
+    /// packs work) and a missing limit reads as unlimited. Only a self-hosted
+    /// install token may be unbounded — the node is the customer's own.
+    #[test]
+    fn a_grant_must_carry_a_bound() {
+        let term = Some(chrono::Utc::now() + chrono::Duration::days(30));
+
+        assert!(!grant_is_bounded("manual", None, None));
+        assert!(!grant_is_bounded("migration", None, None));
+        assert!(!grant_is_bounded("payment", None, None));
+
+        assert!(grant_is_bounded("payment", term, None), "a time plan");
+        assert!(grant_is_bounded("migration", None, Some(10 << 30)), "a volume pack");
+        assert!(grant_is_bounded("install", None, None), "own node");
     }
 }
