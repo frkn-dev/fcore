@@ -142,6 +142,85 @@ pub struct ExpiryMetrics {
     pub expired_renewed: i64,
 }
 
+/// Traffic counted against a subscription's volume pack.
+///
+/// `sub` is the SQL expression naming the subscription: `$1`, or a column of the
+/// outer row such as `g.subscription_id`. One copy for every caller — this
+/// predicate used to be pasted into four queries, which is how the off-by-one
+/// below survived unnoticed.
+///
+/// The baseline is the *purchase*, not the day it happened in. `bucket` is a UTC
+/// midnight, so `bucket >= created_at` dropped the WHOLE bucket that contained
+/// the purchase: a pack bought at 12:17 MSK lost every byte of that day, up to
+/// 21 hours of traffic, on every purchase after 03:00 MSK. The grant now stores
+/// how many bytes that bucket already held (`baseline_bytes`), and the purchase
+/// day is counted from that offset instead of being thrown away.
+///
+/// A `lite` subscription keeps its whole history (it has always been metered);
+/// a time plan that bought a pack counts from the purchase.
+fn pack_used_sql(sub: &str) -> String {
+    format!(
+        r#"
+        WITH base AS (
+            SELECT (date_trunc('day', max(a.created_at) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS day,
+                   COALESCE((SELECT a2.baseline_bytes FROM subscription_access a2
+                              WHERE a2.subscription_id = {sub} AND a2.plan = 'lite'
+                              ORDER BY a2.created_at DESC LIMIT 1), 0) AS bytes
+              FROM subscription_access a
+             WHERE a.subscription_id = {sub} AND a.plan = 'lite'
+        ),
+        counted AS (
+            SELECT t.bucket, SUM(t.uplink_bytes + t.downlink_bytes) AS bytes
+              FROM subscription_traffic t
+             WHERE t.subscription_id = {sub}
+               AND t.period = 'day'
+               AND t.env NOT IN (
+                     SELECT u.env FROM subscription_access u
+                      WHERE u.subscription_id = {sub}
+                        AND u.revoked_at IS NULL
+                        AND u.traffic_limit IS NULL)
+             GROUP BY t.bucket
+        )
+        SELECT COALESCE(SUM(
+                 CASE
+                   WHEN (SELECT s.plan_kind::text FROM subscriptions s
+                          WHERE s.id = {sub}) = 'lite'
+                        THEN c.bytes
+                   WHEN (SELECT day FROM base) IS NULL THEN c.bytes
+                   WHEN c.bucket > (SELECT day FROM base) THEN c.bytes
+                   WHEN c.bucket = (SELECT day FROM base)
+                        THEN GREATEST(c.bytes - (SELECT bytes FROM base), 0)
+                   ELSE 0
+                 END), 0)::BIGINT
+          FROM counted c
+        "#
+    )
+}
+
+/// The same arithmetic as `pack_used_sql`, in Rust, so the rule can be tested
+/// without a database. Keep the two in step.
+fn pack_used_from_buckets(
+    plan_is_lite: bool,
+    base_day: Option<chrono::NaiveDate>,
+    base_bytes: i64,
+    buckets: &[(chrono::NaiveDate, i64)],
+) -> i64 {
+    buckets
+        .iter()
+        .map(|(day, bytes)| {
+            if plan_is_lite {
+                return *bytes;
+            }
+            match base_day {
+                None => *bytes,
+                Some(base) if *day > base => *bytes,
+                Some(base) if *day == base => (*bytes - base_bytes).max(0),
+                Some(_) => 0,
+            }
+        })
+        .sum()
+}
+
 /// One live peer as the cleanup job sees it: its last booked traffic and the
 /// facts about the subscription and grant that own it. The decision itself is
 /// `crate::peers::reap_reason` — pure and tested without a database.
@@ -647,8 +726,26 @@ impl PgPeers {
             .query_one(
                 r#"
                 INSERT INTO subscription_access
-                    (subscription_id, env, plan, protos, sources, expires_at, traffic_limit)
-                VALUES ($1, $2, $3, $4::proto[], $5, $6, $7)
+                    (subscription_id, env, plan, protos, sources, expires_at, traffic_limit,
+                     baseline_bytes)
+                VALUES (
+                    $1, $2, $3, $4::proto[], $5, $6, $7,
+                    -- Only a volume pack needs an offset, and only at insert
+                    -- time: the day the pack was bought may already carry
+                    -- traffic, and that traffic is not the pack's.
+                    CASE WHEN $7::bigint IS NULL THEN NULL ELSE (
+                        SELECT COALESCE(SUM(t.uplink_bytes + t.downlink_bytes), 0)
+                          FROM subscription_traffic t
+                         WHERE t.subscription_id = $1
+                           AND t.period = 'day'
+                           AND t.bucket = (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                           AND t.env NOT IN (
+                                 SELECT u.env FROM subscription_access u
+                                  WHERE u.subscription_id = $1
+                                    AND u.revoked_at IS NULL
+                                    AND u.traffic_limit IS NULL)
+                    ) END
+                )
                 ON CONFLICT (subscription_id, env) WHERE revoked_at IS NULL DO UPDATE
                 SET protos = (
                         SELECT ARRAY(SELECT DISTINCT unnest(subscription_access.protos || EXCLUDED.protos))
@@ -659,6 +756,9 @@ impl PgPeers {
                     plan = COALESCE(subscription_access.plan, EXCLUDED.plan),
                     expires_at = EXCLUDED.expires_at,
                     traffic_limit = EXCLUDED.traffic_limit,
+                    -- A top-up raises a cumulative limit; the meter keeps
+                    -- counting from the first purchase, so the offset stays.
+                    baseline_bytes = subscription_access.baseline_bytes,
                     updated_at = now()
                 RETURNING id, env, plan, protos, sources, expires_at, traffic_limit
                 "#,
@@ -1083,31 +1183,9 @@ impl PgPeers {
             // already, or the next tick would revoke it again.
             let used = if !was_live && revoked_reason.as_deref() == Some(crate::peers::REVOKE_QUOTA)
             {
-                tx.query_one(
-                    r#"
-                    SELECT COALESCE(SUM(t.uplink_bytes + t.downlink_bytes), 0)::BIGINT AS used
-                      FROM subscription_traffic t
-                     WHERE t.subscription_id = $1
-                       AND t.period = 'day'
-                       AND t.bucket >= CASE
-                             WHEN (SELECT s.plan_kind::text FROM subscriptions s
-                                    WHERE s.id = $1) = 'lite'
-                               THEN 'epoch'::timestamptz
-                             ELSE (SELECT max(a.created_at)
-                                     FROM subscription_access a
-                                    WHERE a.subscription_id = $1
-                                      AND a.plan = 'lite')
-                           END
-                       AND t.env NOT IN (
-                             SELECT u.env FROM subscription_access u
-                              WHERE u.subscription_id = $1
-                                AND u.revoked_at IS NULL
-                                AND u.traffic_limit IS NULL)
-                    "#,
-                    &[&subscription_id],
-                )
-                .await?
-                .get("used")
+                tx.query_one(&pack_used_sql("$1"), &[&subscription_id])
+                    .await?
+                    .get("used")
             } else {
                 0
             };
@@ -1667,6 +1745,14 @@ impl PgPeers {
                  DROP INDEX IF EXISTS peers_live_key;
                  ALTER TABLE subscription_access
                      ADD COLUMN IF NOT EXISTS revoked_reason text;
+                 -- How many bytes the purchase day's bucket already held when a
+                 -- volume pack was bought. `bucket` is a UTC midnight, so a
+                 -- meter anchored at `bucket >= created_at` threw the whole day
+                 -- of the purchase away (up to 21 hours of traffic for a pack
+                 -- bought after 03:00 MSK). The meter now counts that day from
+                 -- this offset instead.
+                 ALTER TABLE subscription_access
+                     ADD COLUMN IF NOT EXISTS baseline_bytes bigint;
                  -- Migration marker (0030): a fresh subscription is on the v1
                  -- plane until its first live peer moves it to v2/dual.
                  ALTER TABLE subscriptions
@@ -2220,40 +2306,19 @@ impl PgPeers {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
 
-        let rows = client
-            .query(
-                r#"
+        let sql = format!(
+            r#"
                 SELECT g.subscription_id, g.env
                   FROM subscription_access g
                  WHERE g.revoked_at IS NULL
                    AND g.traffic_limit IS NOT NULL
-                   -- Same window and the same exclusions as `used_bytes_all`:
-                   -- from the first lite purchase, and never the envs the
-                   -- subscription already holds on an unlimited grant.
-                   AND COALESCE((
-                        SELECT SUM(t.uplink_bytes + t.downlink_bytes)
-                          FROM subscription_traffic t
-                         WHERE t.subscription_id = g.subscription_id
-                           AND t.period = 'day'
-                           AND t.bucket >= CASE
-                                 WHEN (SELECT s.plan_kind::text FROM subscriptions s
-                                        WHERE s.id = g.subscription_id) = 'lite'
-                                   THEN 'epoch'::timestamptz
-                                 ELSE (SELECT max(a.created_at)
-                                         FROM subscription_access a
-                                        WHERE a.subscription_id = g.subscription_id
-                                          AND a.plan = 'lite')
-                               END
-                           AND t.env NOT IN (
-                                 SELECT u.env FROM subscription_access u
-                                  WHERE u.subscription_id = g.subscription_id
-                                    AND u.revoked_at IS NULL
-                                    AND u.traffic_limit IS NULL)
-                       ), 0) >= g.traffic_limit
+                   -- Same window and the same exclusions as `used_bytes_all`.
+                   AND COALESCE(({pack}), 0) >= g.traffic_limit
                 "#,
-                &[],
-            )
-            .await?;
+            pack = pack_used_sql("g.subscription_id")
+        );
+
+        let rows = client.query(&sql, &[]).await?;
 
         Ok(rows
             .iter()
@@ -2288,32 +2353,11 @@ impl PgPeers {
         let client = manager.get_client().await?;
         let tx = client.transaction().await?;
 
-        let rows = tx
-            .query(
-                r#"
+        let sql = format!(
+            r#"
                 SELECT g.id, g.env, g.plan, g.protos, g.sources, g.expires_at,
                        g.traffic_limit, g.revoked_at, g.revoked_reason,
-                       COALESCE((
-                           SELECT SUM(t.uplink_bytes + t.downlink_bytes)
-                             FROM subscription_traffic t
-                            WHERE t.subscription_id = g.subscription_id
-                              AND t.period = 'day'
-                              AND t.bucket >= CASE
-                                    WHEN (SELECT s.plan_kind::text FROM subscriptions s
-                                           WHERE s.id = g.subscription_id) = 'lite'
-                                      THEN 'epoch'::timestamptz
-                                    ELSE COALESCE((SELECT max(a.created_at)
-                                                     FROM subscription_access a
-                                                    WHERE a.subscription_id = g.subscription_id
-                                                      AND a.plan = 'lite'),
-                                                  'epoch'::timestamptz)
-                                  END
-                              AND t.env NOT IN (
-                                    SELECT u.env FROM subscription_access u
-                                     WHERE u.subscription_id = g.subscription_id
-                                       AND u.revoked_at IS NULL
-                                       AND u.traffic_limit IS NULL)
-                       ), 0)::BIGINT AS used
+                       COALESCE(({pack}), 0)::BIGINT AS used
                   FROM subscription_access g
                  WHERE g.subscription_id = $1 AND g.traffic_limit IS NOT NULL
                    -- Only the grants this purchase belongs to: the live ones,
@@ -2329,9 +2373,10 @@ impl PgPeers {
                  ORDER BY g.env
                  FOR UPDATE
                 "#,
-                &[&subscription_id],
-            )
-            .await?;
+            pack = pack_used_sql("g.subscription_id")
+        );
+
+        let rows = tx.query(&sql, &[&subscription_id]).await?;
 
         let mut renewed = Vec::new();
         for row in &rows {
@@ -2441,42 +2486,12 @@ impl PgPeers {
         let client = manager.get_client().await?;
 
         let row = client
-            .query_one(
-                r#"
-                SELECT COALESCE(SUM(t.uplink_bytes + t.downlink_bytes), 0)::BIGINT AS used
-                  FROM subscription_traffic t
-                 WHERE t.subscription_id = $1
-                   AND t.period = 'day'
-                   -- Baseline: a traffic-only subscription has always been
-                   -- metered, so its whole history counts; a time plan that
-                   -- bought a package on top only counts from that purchase.
-                   -- `max`, not `min`: an exhausted grant is revoked, and the
-                   -- next purchase inserts a NEW row — the current package
-                   -- starts at that row, so its meter starts at zero again.
-                   AND t.bucket >= CASE
-                         WHEN (SELECT s.plan_kind::text FROM subscriptions s
-                                WHERE s.id = $1) = 'lite'
-                           THEN 'epoch'::timestamptz
-                         ELSE COALESCE(
-                                (SELECT max(a.created_at) FROM subscription_access a
-                                  WHERE a.subscription_id = $1 AND a.plan = 'lite'),
-                                'epoch'::timestamptz)
-                       END
-                   AND t.env NOT IN (
-                         SELECT a.env FROM subscription_access a
-                          WHERE a.subscription_id = $1
-                            AND a.revoked_at IS NULL
-                            AND a.traffic_limit IS NULL)
-                "#,
-                &[&subscription_id],
-            )
+            .query_one(&pack_used_sql("$1"), &[&subscription_id])
             .await?;
 
         Ok(row.get("used"))
     }
 
-    /// Bytes that count against a grant: the subscription-wide total when the
-    /// grant is metered (a volume package), its own env otherwise.
     pub async fn used_bytes_for(
         &self,
         subscription_id: Uuid,
@@ -3219,5 +3234,69 @@ mod grant_filter_tests {
         let mesh = announced(&[("0001", &[Tag::AmneziaPeer])]);
         let kept = filter_protos_for_env(&asked, "0001", &mesh);
         assert_eq!(kept, asked.to_vec());
+    }
+}
+
+#[cfg(test)]
+mod pack_used_tests {
+    use super::pack_used_from_buckets;
+    use chrono::NaiveDate;
+
+    fn d(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, day).unwrap()
+    }
+
+    /// The bug this rule exists for: a pack bought at 12:17 MSK lost the whole
+    /// purchase day, because `bucket` is a UTC midnight and the old meter asked
+    /// for `bucket >= created_at`. Only the bytes spent BEFORE the purchase in
+    /// that bucket are not the pack's.
+    #[test]
+    fn the_purchase_day_counts_from_the_offset() {
+        let buckets = [(d(27), 5_000), (d(28), 1_056), (d(29), 800)];
+        // 400 bytes were already there when the pack was bought on the 28th.
+        assert_eq!(
+            pack_used_from_buckets(false, Some(d(28)), 400, &buckets),
+            1_456,
+            "800 on the 29th + (1056 - 400) on the purchase day"
+        );
+    }
+
+    /// A purchase at 00:30 UTC leaves almost nothing to subtract.
+    #[test]
+    fn an_early_purchase_subtracts_almost_nothing() {
+        let buckets = [(d(28), 1_000), (d(29), 100)];
+        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 10, &buckets), 1_090);
+    }
+
+    /// A top-up keeps the first purchase as the anchor, so earlier days stay
+    /// excluded and the meter does not restart.
+    #[test]
+    fn days_before_the_purchase_stay_out() {
+        let buckets = [(d(26), 9_999), (d(27), 9_999), (d(28), 500)];
+        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 0, &buckets), 500);
+    }
+
+    /// The offset can exceed the bucket (the day was trimmed, or the pack was
+    /// bought at the very end of it): the purchase day then contributes zero,
+    /// never a negative number.
+    #[test]
+    fn an_offset_larger_than_the_bucket_is_floored() {
+        let buckets = [(d(28), 100)];
+        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 5_000, &buckets), 0);
+    }
+
+    /// A traffic-only subscription has always been metered: its whole history
+    /// counts, whatever the baseline says.
+    #[test]
+    fn a_lite_subscription_counts_its_whole_history() {
+        let buckets = [(d(1), 1_000), (d(2), 2_000)];
+        assert_eq!(pack_used_from_buckets(true, Some(d(2)), 1_500, &buckets), 3_000);
+    }
+
+    /// No pack bought yet: nothing to subtract.
+    #[test]
+    fn without_a_baseline_every_bucket_counts() {
+        let buckets = [(d(28), 700)];
+        assert_eq!(pack_used_from_buckets(false, None, 0, &buckets), 700);
     }
 }
