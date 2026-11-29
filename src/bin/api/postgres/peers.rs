@@ -142,6 +142,28 @@ pub struct ExpiryMetrics {
     pub expired_renewed: i64,
 }
 
+/// Envs a client still connects through before it moves to its shard.
+///
+/// `dev` is where almost every v1 client lives today; `wl` and `ru` are the
+/// remaining legacy pools.
+const LEGACY_PACK_ENVS: &str = "'dev','wl','ru'";
+
+/// Which traffic rows spend a pack: `base` (the grant's own env) plus, while the
+/// subscription has no live peer, the legacy envs.
+///
+/// A customer who has not moved to his shard yet still surfs through `dev`, so
+/// his pack must burn that traffic — otherwise he holds a pack that never moves
+/// while his old per-subscription limit runs out and cuts him off. As soon as a
+/// peer exists the pack counts its own env only, which is what keeps Standard
+/// traffic out of a Super Duper pack.
+fn pack_env_predicate(sub: &str, base: &str) -> String {
+    format!(
+        "({base} OR (t.env IN ({LEGACY_PACK_ENVS}) AND NOT EXISTS (
+             SELECT 1 FROM peers p
+              WHERE p.subscription_id = {sub} AND p.revoked_at IS NULL)))"
+    )
+}
+
 /// Traffic counted against ONE metered grant.
 ///
 /// `sub` names the subscription (`$1`, or `g.subscription_id` for the callers
@@ -192,7 +214,7 @@ fn pack_used_sql(sub: &str, env_pred: &str) -> String {
                    WHEN c.bucket = (SELECT day FROM base)
                         THEN GREATEST(c.bytes - (SELECT bytes FROM base), 0)
                    ELSE 0
-                 END), 0)::BIGINT
+                 END), 0)::BIGINT AS used
           FROM counted c
         "#
     )
@@ -1205,7 +1227,7 @@ impl PgPeers {
             let used = if !was_live && revoked_reason.as_deref() == Some(crate::peers::REVOKE_QUOTA)
             {
                 tx.query_one(
-                    &pack_used_sql("$1", "t.env = $2::text"),
+                    &pack_used_sql("$1", &pack_env_predicate("$1", "t.env = $2::text")),
                     &[&subscription_id, &env_raw],
                 )
                 .await?
@@ -2311,7 +2333,7 @@ impl PgPeers {
                    -- Same window and the same exclusions as `used_bytes_all`.
                    AND COALESCE(({pack}), 0) >= g.traffic_limit
                 "#,
-            pack = pack_used_sql("g.subscription_id", "t.env = g.env")
+            pack = pack_used_sql("g.subscription_id", &pack_env_predicate("g.subscription_id", "t.env = g.env"))
         );
 
         let rows = client.query(&sql, &[]).await?;
@@ -2369,7 +2391,7 @@ impl PgPeers {
                  ORDER BY g.env
                  FOR UPDATE
                 "#,
-            pack = pack_used_sql("g.subscription_id", "t.env = g.env")
+            pack = pack_used_sql("g.subscription_id", &pack_env_predicate("g.subscription_id", "t.env = g.env"))
         );
 
         let rows = tx.query(&sql, &[&subscription_id]).await?;
@@ -2489,12 +2511,12 @@ impl PgPeers {
 
         let row = client
             .query_one(
-                &pack_used_sql("$1", "t.env = $2::text"),
+                &pack_used_sql("$1", &pack_env_predicate("$1", "t.env = $2::text")),
                 &[&subscription_id, &env.to_string()],
             )
             .await?;
 
-        Ok(row.get("used"))
+        Ok(row.try_get("used")?)
     }
 
     pub async fn used_bytes_all(&self, subscription_id: Uuid) -> Result<i64> {
@@ -2503,12 +2525,12 @@ impl PgPeers {
 
         let row = client
             .query_one(
-                &pack_used_sql("$1", &metered_envs_sql("$1")),
+                &pack_used_sql("$1", &pack_env_predicate("$1", &metered_envs_sql("$1"))),
                 &[&subscription_id],
             )
             .await?;
 
-        Ok(row.get("used"))
+        Ok(row.try_get("used")?)
     }
 
     pub async fn used_bytes_for(
@@ -2539,7 +2561,7 @@ impl PgPeers {
             )
             .await?;
 
-        Ok(row.get("used"))
+        Ok(row.try_get("used")?)
     }
 }
 
