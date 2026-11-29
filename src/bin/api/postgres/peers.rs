@@ -1747,14 +1747,6 @@ impl PgPeers {
                  DROP INDEX IF EXISTS peers_live_key;
                  ALTER TABLE subscription_access
                      ADD COLUMN IF NOT EXISTS revoked_reason text;
-                 -- How many bytes the purchase day's bucket already held when a
-                 -- volume pack was bought. `bucket` is a UTC midnight, so a
-                 -- meter anchored at `bucket >= created_at` threw the whole day
-                 -- of the purchase away (up to 21 hours of traffic for a pack
-                 -- bought after 03:00 MSK). The meter now counts that day from
-                 -- this offset instead.
-                 ALTER TABLE subscription_access
-                     ADD COLUMN IF NOT EXISTS baseline_bytes bigint;
                  -- Migration marker (0030): a fresh subscription is on the v1
                  -- plane until its first live peer moves it to v2/dual.
                  ALTER TABLE subscriptions
@@ -1764,27 +1756,7 @@ impl PgPeers {
                   -- max()+1: two accounts created at the same time must not get
                   -- the same shard, and a revoked one must not be handed out
                   -- again while its nodes still exist.
-                  CREATE SEQUENCE IF NOT EXISTS selfhosted_shard_seq START WITH 1;
-                  -- Append-only history of paid terms running out. A renewal
-                  -- clears `revoked_at`/`revoked_reason` on the grant, so after
-                  -- the fact the database cannot tell an expired-and-renewed
-                  -- customer from one who never lapsed. This row keeps that
-                  -- fact: written when the clock closes a grant, stamped when
-                  -- the same grant is revived.
-                  CREATE TABLE IF NOT EXISTS access_expiry_events (
-                      id              bigserial PRIMARY KEY,
-                      subscription_id uuid        NOT NULL,
-                      env             text        NOT NULL,
-                      plan            text,
-                      expired_at      timestamptz NOT NULL DEFAULT now(),
-                      renewed_at      timestamptz,
-                      renewed_by      text
-                  );
-                  CREATE INDEX IF NOT EXISTS access_expiry_events_by_day
-                      ON access_expiry_events (expired_at);
-                  CREATE INDEX IF NOT EXISTS access_expiry_events_open
-                      ON access_expiry_events (subscription_id, env)
-                      WHERE renewed_at IS NULL;",
+                  CREATE SEQUENCE IF NOT EXISTS selfhosted_shard_seq START WITH 1;",
             )
             .await?;
 
