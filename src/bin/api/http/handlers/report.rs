@@ -879,6 +879,24 @@ fn reject_report(status: u16, reason: &str, body: &Value) -> warp::reply::Respon
     json_status(status, reason)
 }
 
+/// Отличает отчёт нового формата от старого: оба приезжают с вложенным
+/// `report`, но у нового внутри есть поля, которых старый `ReportBody` не знает
+/// (`attempts`, `targets`, `mode`, `tunnel`, `mtu`, `config`).
+///
+/// Без этого различия отчёт нового клиента уходил в старую ветку, serde молча
+/// выбрасывал всё, что не описано в `ReportBody`, и в базе оставалась одна
+/// строка наблюдения (host + protocol) — то есть «с отчётом» на карточке
+/// поддержки, за которым ничего нет.
+fn looks_like_rich_report(body: &Value) -> bool {
+    let rich = body
+        .get("report")
+        .filter(|v| v.is_object())
+        .unwrap_or(body);
+    ["attempts", "targets", "mode", "tunnel", "mtu", "config"]
+        .iter()
+        .any(|key| rich.get(*key).map(|v| !v.is_null()).unwrap_or(false))
+}
+
 pub async fn gateway_report_handler<N, C, S>(
     body: Value,
     memory: MemSync<N, C, S>,
@@ -925,7 +943,7 @@ where
     // отчёт, `scan` — срез «Check all servers». Идём прежними путями, чтобы
     // поведение старых клиентов не менялось ни на байт. `report_id` есть в
     // обоих семействах, поэтому различать по нему нельзя.
-    if body.get("report").map(|v| v.is_object()).unwrap_or(false) {
+    if body.get("report").map(|v| v.is_object()).unwrap_or(false) && !looks_like_rich_report(&body) {
         let envelope: BlockReportEnvelope = match serde_json::from_value(body.clone()) {
             Ok(v) => v,
             Err(e) => return Ok(reject_report(400, &format!("invalid_report: {e}"), &body)),
@@ -973,6 +991,15 @@ where
     if let Some(sub) = sub_id {
         if !sub_limiter.check(sub) {
             return Ok(reject_report(429, "too_many_requests_subscription", &body));
+        }
+    }
+
+    // Текст формы «Напишите нам» едет этим же телом. В старой ветке его
+    // сохраняет gateway_block_report_handler; здесь это надо сделать самим,
+    // иначе сообщение с rich-отчётом молча теряется.
+    if body.get("feedback").is_some() {
+        if let Ok(envelope) = serde_json::from_value::<BlockReportEnvelope>(body.clone()) {
+            store_feedback(&memory, &envelope, sub_id, ip).await;
         }
     }
 
@@ -2075,6 +2102,39 @@ mod tests {
         });
         let parsed: BlockReportEnvelope = serde_json::from_value(body).unwrap();
         assert!(parsed.feedback.is_none());
+    }
+
+    /// Both families nest their payload under `report`, so the dispatcher needs a
+    /// discriminator: a rich report carries fields the legacy `ReportBody` does
+    /// not declare, and routing it to the legacy branch dropped them silently.
+    #[test]
+    fn rich_reports_are_told_apart_from_legacy_ones() {
+        let legacy = serde_json::json!({
+            "auth_data": {"id": "f76c2814-f9ed-4a40-a231-d34ec51f7584"},
+            "report_id": "11111111-2222-3333-4444-555555555555",
+            "report": {"target": {"host": "1.2.3.4", "port": 443, "protocol": "awg"},
+                       "session": {"connected": true}}
+        });
+        assert!(!looks_like_rich_report(&legacy), "legacy report must keep its branch");
+
+        for marker in ["attempts", "targets", "mode", "tunnel", "mtu", "config"] {
+            let rich = serde_json::json!({
+                "auth_data": {"id": "f76c2814-f9ed-4a40-a231-d34ec51f7584"},
+                "report_id": "11111111-2222-3333-4444-555555555555",
+                "report": {"target": {"host": "1.2.3.4", "port": 443, "protocol": "awg"},
+                           marker: if marker == "mode" { serde_json::json!("tunnel") }
+                                   else { serde_json::json!([{"x": 1}]) }}
+            });
+            assert!(looks_like_rich_report(&rich), "marker {marker} must select the rich branch");
+        }
+
+        // The first generation of the rich format had no wrapper object.
+        let toplevel = serde_json::json!({
+            "auth_data": {"id": "f76c2814-f9ed-4a40-a231-d34ec51f7584"},
+            "report_id": "11111111-2222-3333-4444-555555555555",
+            "attempts": [{"outcome": "ok"}]
+        });
+        assert!(looks_like_rich_report(&toplevel), "top-level rich payload");
     }
 
     /// Clients from 4.8.14.1xx send the rich payload under `report`; the first
