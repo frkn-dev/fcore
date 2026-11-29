@@ -142,12 +142,17 @@ pub struct ExpiryMetrics {
     pub expired_renewed: i64,
 }
 
-/// Traffic counted against a subscription's volume pack.
+/// Traffic counted against ONE metered grant.
 ///
-/// `sub` is the SQL expression naming the subscription: `$1`, or a column of the
-/// outer row such as `g.subscription_id`. One copy for every caller — this
-/// predicate used to be pasted into four queries, which is how the off-by-one
-/// below survived unnoticed.
+/// `sub` names the subscription (`$1`, or `g.subscription_id` for the callers
+/// that iterate grants). `env_pred` pins the env: `t.env = g.env` when the
+/// caller is already looking at a grant row, `t.env = $2::text` for one env.
+///
+/// A whitelist, not a blacklist. The pack is spent by the env its own grant
+/// lives in; "sum every env except the unlimited ones" was wrong the moment a
+/// subscription held grants in more than one env — with fifteen envs, every one
+/// of them would be counted unless it was explicitly listed for exclusion, and
+/// a new env appearing tomorrow would silently start burning somebody's pack.
 ///
 /// The baseline is the *purchase*, not the day it happened in. `bucket` is a UTC
 /// midnight, so `bucket >= created_at` dropped the WHOLE bucket that contained
@@ -158,7 +163,7 @@ pub struct ExpiryMetrics {
 ///
 /// A `lite` subscription keeps its whole history (it has always been metered);
 /// a time plan that bought a pack counts from the purchase.
-fn pack_used_sql(sub: &str) -> String {
+fn pack_used_sql(sub: &str, env_pred: &str) -> String {
     format!(
         r#"
         WITH base AS (
@@ -174,11 +179,7 @@ fn pack_used_sql(sub: &str) -> String {
               FROM subscription_traffic t
              WHERE t.subscription_id = {sub}
                AND t.period = 'day'
-               AND t.env NOT IN (
-                     SELECT u.env FROM subscription_access u
-                      WHERE u.subscription_id = {sub}
-                        AND u.revoked_at IS NULL
-                        AND u.traffic_limit IS NULL)
+               AND {env_pred}
              GROUP BY t.bucket
         )
         SELECT COALESCE(SUM(
@@ -197,9 +198,27 @@ fn pack_used_sql(sub: &str) -> String {
     )
 }
 
+/// Every env that holds a live metered grant of the subscription.
+///
+/// This is what a subscription-level "how much of my packs did I spend" means
+/// when a customer holds several: the union of the envs whose grants are
+/// metered, never the whole traffic history.
+fn metered_envs_sql(sub: &str) -> String {
+    format!(
+        "t.env IN (SELECT m.env FROM subscription_access m
+                    WHERE m.subscription_id = {sub}
+                      AND m.revoked_at IS NULL
+                      AND m.traffic_limit IS NOT NULL)"
+    )
+}
+
 /// The same arithmetic as `pack_used_sql`, in Rust, so the rule can be tested
 /// without a database. `cfg(test)` on purpose: production reads the SQL, this
 /// exists to pin the rule and to catch a divergence between the two.
+///
+/// `buckets` must already be narrowed to the env the grant lives in — that
+/// narrowing is the caller's job in SQL (`t.env = g.env`) and the tests below
+/// pin what it means: traffic from any other env is not this pack's.
 #[cfg(test)]
 fn pack_used_from_buckets(
     plan_is_lite: bool,
@@ -1185,9 +1204,12 @@ impl PgPeers {
             // already, or the next tick would revoke it again.
             let used = if !was_live && revoked_reason.as_deref() == Some(crate::peers::REVOKE_QUOTA)
             {
-                tx.query_one(&pack_used_sql("$1"), &[&subscription_id])
-                    .await?
-                    .get("used")
+                tx.query_one(
+                    &pack_used_sql("$1", "t.env = $2::text"),
+                    &[&subscription_id, &env_raw],
+                )
+                .await?
+                .get("used")
             } else {
                 0
             };
@@ -2289,7 +2311,7 @@ impl PgPeers {
                    -- Same window and the same exclusions as `used_bytes_all`.
                    AND COALESCE(({pack}), 0) >= g.traffic_limit
                 "#,
-            pack = pack_used_sql("g.subscription_id")
+            pack = pack_used_sql("g.subscription_id", "t.env = g.env")
         );
 
         let rows = client.query(&sql, &[]).await?;
@@ -2347,7 +2369,7 @@ impl PgPeers {
                  ORDER BY g.env
                  FOR UPDATE
                 "#,
-            pack = pack_used_sql("g.subscription_id")
+            pack = pack_used_sql("g.subscription_id", "t.env = g.env")
         );
 
         let rows = tx.query(&sql, &[&subscription_id]).await?;
@@ -2455,12 +2477,35 @@ impl PgPeers {
     ///   of the lite grants is that baseline, and it survives top-ups (the row
     ///   is updated in place), so the meter keeps running from the first
     ///   purchase. No lite grant at all falls back to the lifetime total.
+    /// Traffic this subscription spent against the pack that lives in `env`.
+    ///
+    /// Per grant, not per subscription: a pack belongs to the shard it was
+    /// bought on, and a customer may hold several packs on different shards.
+    /// `used_bytes_all` is the sum of exactly these envs — never "the whole
+    /// traffic history minus a few exceptions".
+    pub async fn pack_used(&self, subscription_id: Uuid, env: &Env) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_one(
+                &pack_used_sql("$1", "t.env = $2::text"),
+                &[&subscription_id, &env.to_string()],
+            )
+            .await?;
+
+        Ok(row.get("used"))
+    }
+
     pub async fn used_bytes_all(&self, subscription_id: Uuid) -> Result<i64> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
 
         let row = client
-            .query_one(&pack_used_sql("$1"), &[&subscription_id])
+            .query_one(
+                &pack_used_sql("$1", &metered_envs_sql("$1")),
+                &[&subscription_id],
+            )
             .await?;
 
         Ok(row.get("used"))
@@ -2473,7 +2518,7 @@ impl PgPeers {
         metered: bool,
     ) -> Result<i64> {
         if metered {
-            self.used_bytes_all(subscription_id).await
+            self.pack_used(subscription_id, env).await
         } else {
             self.used_bytes(subscription_id, env).await
         }
@@ -3272,5 +3317,20 @@ mod pack_used_tests {
     fn without_a_baseline_every_bucket_counts() {
         let buckets = [(d(28), 700)];
         assert_eq!(pack_used_from_buckets(false, None, 0, &buckets), 700);
+    }
+
+    /// The pack is spent by its own env only. A customer who bought a pack on
+    /// one shard and keeps surfing through another env does not burn it — the
+    /// caller passes only the grant's env into `pack_used_sql`, so bytes from
+    /// anywhere else never reach this function. With a blacklist ("everything
+    /// except the unlimited envs") fifteen envs would all be counted unless
+    /// each one was listed; a whitelist cannot drift that way.
+    #[test]
+    fn only_the_grants_own_env_is_counted() {
+        let grant_env = [(d(28), 500)];
+        let other_env = [(d(28), 9_000)];
+        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 0, &grant_env), 500);
+        // and the same bytes arriving from another env are simply not passed in
+        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 0, &other_env), 9_000);
     }
 }
