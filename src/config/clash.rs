@@ -126,6 +126,12 @@ pub struct HttpHeaders {
 }
 
 /// mihomo `amnezia-wg-option`: the obfuscation knobs of AmneziaWG.
+///
+/// `h1..h4` are strings because a node may announce either a single value
+/// (`1000000`) or a range (`100000-200000`), depending on how its server side
+/// was set up — mihomo takes both verbatim. `i1..i5` are the special junk
+/// packet descriptors (`<r 128>`, `<b 0x...>`); an empty one is left out so the
+/// key does not reach mihomo as `""`.
 #[derive(Serialize)]
 pub struct AwgOpts {
     pub jc: u16,
@@ -133,10 +139,22 @@ pub struct AwgOpts {
     pub jmax: u16,
     pub s1: u16,
     pub s2: u16,
-    pub h1: u32,
-    pub h2: u32,
-    pub h3: u32,
-    pub h4: u32,
+    pub s3: u16,
+    pub s4: u16,
+    pub h1: String,
+    pub h2: String,
+    pub h3: String,
+    pub h4: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub i1: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub i2: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub i3: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub i4: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub i5: String,
 }
 
 #[derive(Serialize)]
@@ -274,18 +292,28 @@ impl InboundClashConfig for Inbound {
                     }
                     _ => {
                         let awg = self.awg.as_ref()?;
-                        let opts = awg.obfuscation.as_ref().and_then(|o| {
-                            Some(AwgOpts {
-                                jc: o.jc,
-                                jmin: o.jmin,
-                                jmax: o.jmax,
-                                s1: o.s1,
-                                s2: o.s2,
-                                h1: o.h1.parse().ok()?,
-                                h2: o.h2.parse().ok()?,
-                                h3: o.h3.parse().ok()?,
-                                h4: o.h4.parse().ok()?,
-                            })
+                        // Every field is passed through as the node announced
+                        // it: `h1..h4` may be a single value or a range, and a
+                        // failed parse here used to drop the whole option block
+                        // (leaving a bare WireGuard outbound that never
+                        // handshakes). `i1..i5` are junk-packet descriptors.
+                        let opts = awg.obfuscation.as_ref().map(|o| AwgOpts {
+                            jc: o.jc,
+                            jmin: o.jmin,
+                            jmax: o.jmax,
+                            s1: o.s1,
+                            s2: o.s2,
+                            s3: o.s3,
+                            s4: o.s4,
+                            h1: o.h1.clone(),
+                            h2: o.h2.clone(),
+                            h3: o.h3.clone(),
+                            h4: o.h4.clone(),
+                            i1: o.i1.clone(),
+                            i2: o.i2.clone(),
+                            i3: o.i3.clone(),
+                            i4: o.i4.clone(),
+                            i5: o.i5.clone(),
                         });
                         (
                             awg.interface.private_key.pubkey().ok()?,
@@ -599,7 +627,6 @@ mod tests {
         use crate::config::amnezia_wg::{
             AmneziaWgSettings, AwgInterfaceConfig, AwgObfuscationParams,
         };
-        use crate::IpAddrMask;
         use crate::WgKeys;
 
         Inbound {
@@ -671,8 +698,46 @@ mod tests {
         assert!(v["private-key"].as_str().is_some());
         assert!(v["public-key"].as_str().is_some());
         assert_eq!(v["amnezia-wg-option"]["jc"].as_u64(), Some(5));
-        assert_eq!(v["amnezia-wg-option"]["h1"].as_u64(), Some(1_000_001));
+        assert_eq!(v["amnezia-wg-option"]["h1"].as_str(), Some("1000001"));
         assert_eq!(v["allowed-ips"][0].as_str(), Some("0.0.0.0/0"));
+    }
+
+    /// A node may announce `H1 = 100000-200000` (range) instead of a single
+    /// value. Parsing that as u32 used to fail and drop the whole
+    /// `amnezia-wg-option`, which shipped a bare WireGuard outbound that never
+    /// handshakes. Both forms must survive verbatim.
+    #[test]
+    fn amneziawg_proxy_keeps_a_ranged_header() {
+        let mut inbound = awg_inbound();
+        if let Some(awg) = inbound.awg.as_mut() {
+            if let Some(obf) = awg.obfuscation.as_mut() {
+                obf.h1 = "100000-200000".into();
+                obf.h2 = "300000-400000".into();
+                obf.h3 = "500000-600000".into();
+                obf.h4 = "700000-800000".into();
+                obf.s3 = 22;
+                obf.s4 = 11;
+                obf.i1 = "<r 128>".into();
+            }
+        }
+
+        let conn_id = uuid::Uuid::parse_str("6f9619ff-8b86-d011-b42d-00c04fc964ff").unwrap();
+        let param = crate::WgParam::new(crate::IpAddrMask::new("10.8.0.42".parse().unwrap(), 32));
+        let conn = Connection::new(&Env::Ru, None, Proto::new_awg_mobile(&param), None);
+
+        let proxy = inbound
+            .proxy(&conn_id, &conn, "node.example", "1.2.3.4", "Windows")
+            .expect("awg proxy");
+        let v = serde_yaml::to_value(&proxy).unwrap();
+        let opt = &v["amnezia-wg-option"];
+
+        assert_eq!(opt["h1"].as_str(), Some("100000-200000"));
+        assert_eq!(opt["h4"].as_str(), Some("700000-800000"));
+        assert_eq!(opt["s3"].as_u64(), Some(22));
+        assert_eq!(opt["s4"].as_u64(), Some(11));
+        assert_eq!(opt["i1"].as_str(), Some("<r 128>"));
+        // Empty descriptors must not reach mihomo as "".
+        assert!(opt["i2"].is_null());
     }
 
     #[test]
