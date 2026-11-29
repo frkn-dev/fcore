@@ -472,7 +472,13 @@ fn report_transport(probe: &Option<Value>) -> Option<String> {
 
 /// Режим отчёта, если клиент его прислал.
 fn report_mode(body: &Value) -> Option<String> {
-    body.get("mode")
+    // Clients 4.8.14.x nest the whole rich payload under `report` and put `mode`
+    // there; the first generation sent it at the top level. Reading only the top
+    // level left the column empty for every current client, which is the line
+    // the dashboard shows as "режим".
+    let rich = body.get("report").filter(|v| v.is_object());
+    rich.and_then(|r| r.get("mode"))
+        .or_else(|| body.get("mode"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
