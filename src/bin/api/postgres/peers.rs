@@ -198,7 +198,9 @@ fn pack_used_sql(sub: &str) -> String {
 }
 
 /// The same arithmetic as `pack_used_sql`, in Rust, so the rule can be tested
-/// without a database. Keep the two in step.
+/// without a database. `cfg(test)` on purpose: production reads the SQL, this
+/// exists to pin the rule and to catch a divergence between the two.
+#[cfg(test)]
 fn pack_used_from_buckets(
     plan_is_lite: bool,
     base_day: Option<chrono::NaiveDate>,
