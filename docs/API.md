@@ -979,7 +979,7 @@ api сам собирал, рендерил и отправлял сводку; 
       "nodes_total": 64, "nodes_online": 55,
       "by_env": [["dev", 10, 9], ["премиум", 20, 18]],
       "alerts_total": 3, "alerts_by_rule": [["node_offline", 2]],
-      "alert_hosts": [["mis-at-vie-core-01.beacon.frkn.org", 2]],
+      "alert_hosts": [["ncr-nl-ams-core-01.beacon.frkn.org", 2]],
       "downtime_minutes": 12,
       "connects": 3422, "connecting_subs": 890,
       "by_protocol": [["AmneziaWg", 2100]],
