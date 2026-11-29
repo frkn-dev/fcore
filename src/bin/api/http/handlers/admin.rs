@@ -507,6 +507,72 @@ where
     Ok(Box::new(warp::reply::json(&counts)))
 }
 
+/// `GET /admin/api/metrics/access?day=YYYY-MM-DD` — paid terms that ran out.
+///
+/// One row of the daily ops picture: how many paid grants expired that day and
+/// how many of them came back (a renewal stamps the event). The dashboard reads
+/// it together with payment-gw's `/analytics/sales`, which owns the money side —
+/// api never sees `payment.transactions`.
+pub async fn admin_api_access_metrics_handler<N, C, S>(
+    query: std::collections::HashMap<String, String>,
+    memory: MemSync<N, C, S>,
+    admin_enabled: bool,
+    admin_token: String,
+    auth_header: Option<String>,
+) -> Result<Box<dyn warp::Reply + Send>, warp::Rejection>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq,
+{
+    if !admin_enabled {
+        return Ok(not_found());
+    }
+    if !check_token(auth_header, &admin_token) {
+        return Ok(unauthorized());
+    }
+
+    // Default is today in the server's own timezone (MSK on prod), the same
+    // boundary `expired_at` is written with — comparing a UTC date here would
+    // move the first three hours of every day into the previous bucket.
+    let day = match query.get("day") {
+        Some(raw) => match chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+            Ok(day) => day,
+            Err(_) => {
+                return Ok(Box::new(warp::reply::with_status(
+                    warp::reply::json(&serde_json::json!({
+                        "status": 400,
+                        "message": "day must be YYYY-MM-DD",
+                    })),
+                    StatusCode::BAD_REQUEST,
+                )))
+            }
+        },
+        None => chrono::Local::now().date_naive(),
+    };
+
+    match memory.db.peers().expiry_metrics(day).await {
+        Ok(metrics) => Ok(Box::new(warp::reply::json(&metrics))),
+        Err(e) => {
+            error!("access metrics for {} failed: {}", day, e);
+            Ok(Box::new(warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({
+                    "status": 500,
+                    "message": "Database error",
+                })),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )))
+        }
+    }
+}
+
 pub async fn admin_api_subscriptions_handler<N, C, S>(
     memory: MemSync<N, C, S>,
     admin_enabled: bool,

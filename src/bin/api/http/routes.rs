@@ -507,6 +507,18 @@ where
             .and(warp::header::optional::<String>("authorization"))
             .and_then(admin_api_subscriptions_count_handler);
 
+        // Daily access metrics: paid terms that ran out and whether they came
+        // back. The money side stays in payment-gw; the dashboard joins the two.
+        let admin_api_access_metrics_route = warp::get()
+            .and(warp::path!("admin" / "api" / "metrics" / "access"))
+            .and(warp::path::end())
+            .and(warp::query::<std::collections::HashMap<String, String>>())
+            .and(with_sync(self.sync.clone()))
+            .and(with_param_bool(admin_enabled))
+            .and(with_param_string(admin_token.clone()))
+            .and(warp::header::optional::<String>("authorization"))
+            .and_then(admin_api_access_metrics_handler);
+
         let admin_api_subscription_connections_route = warp::get()
             .and(warp::path!(
                 "admin" / "api" / "subscriptions" / Uuid / "connections"
@@ -750,6 +762,7 @@ where
             .or(admin_api_node_metrics_route)
             .or(admin_api_subscriptions_route)
             .or(admin_api_subscriptions_count_route)
+            .or(admin_api_access_metrics_route)
             .or(admin_api_subscription_connections_route)
             .or(admin_api_connections_route)
             .or(admin_api_assign_premium_route)

@@ -2832,6 +2832,20 @@ where
         return Ok(None);
     }
 
+    // Keep the fact that a paid term ran out: a later renewal clears
+    // `revoked_at` on the grant, so this is the only record that lets the
+    // dashboard separate "expired and came back" from "never lapsed".
+    if reason == crate::peers::REVOKE_EXPIRED {
+        if let Err(e) = db.record_expiry(subscription_id, env).await {
+            tracing::error!(
+                "revoke_env_access: cannot record expiry of {} in {}: {}",
+                subscription_id,
+                env,
+                e
+            );
+        }
+    }
+
     memory
         .memory
         .write()

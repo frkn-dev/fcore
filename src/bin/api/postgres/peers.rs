@@ -128,6 +128,20 @@ pub enum Inserted {
     Conflict,
 }
 
+/// One day of paid terms running out, from `access_expiry_events`.
+///
+/// `expired` is the total, `expired_lost` the ones still unrenewed, so
+/// `expired - expired_lost == expired_renewed` by construction. Serialised as
+/// camelCase for the dashboard, which speaks the same shape everywhere.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpiryMetrics {
+    pub day: String,
+    pub expired: i64,
+    pub expired_lost: i64,
+    pub expired_renewed: i64,
+}
+
 /// One live peer as the cleanup job sees it: its last booked traffic and the
 /// facts about the subscription and grant that own it. The decision itself is
 /// `crate::peers::reap_reason` — pure and tested without a database.
@@ -1113,6 +1127,22 @@ impl PgPeers {
             )
             .await?;
 
+            // Close the loop in the expiry history: this grant had a paid term
+            // run out and the customer came back. Same transaction, so a
+            // renewal can never be counted as "lost" by a concurrent metrics
+            // read.
+            if !was_live && revoked_reason.as_deref() == Some(crate::peers::REVOKE_EXPIRED) {
+                tx.execute(
+                    r#"
+                    UPDATE access_expiry_events
+                       SET renewed_at = now(), renewed_by = $3
+                     WHERE subscription_id = $1 AND env = $2 AND renewed_at IS NULL
+                    "#,
+                    &[&subscription_id, &env_raw, &"renewal"],
+                )
+                .await?;
+            }
+
             renewed.push(RenewedGrant {
                 row: AccessRow {
                     expires_at: next.expires_at,
@@ -1149,6 +1179,88 @@ impl PgPeers {
             .await?;
 
         Ok(done > 0)
+    }
+
+    // ------------------------------------------------------- expiry history
+
+    /// Writes the fact that a paid term ran out. Called when the clock closes a
+    /// grant (`revoke_env_access` with reason `expired`) — the row stays open
+    /// until a renewal stamps it, so "expired and did not come back" is a real
+    /// query instead of a guess.
+    pub async fn record_expiry(&self, subscription_id: Uuid, env: &Env) -> Result<()> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        client
+            .execute(
+                r#"
+                INSERT INTO access_expiry_events (subscription_id, env, plan)
+                SELECT $1, $2, plan FROM subscription_access
+                 WHERE subscription_id = $1 AND env = $2
+                 ORDER BY created_at DESC
+                 LIMIT 1
+                "#,
+                &[&subscription_id, &env.to_string()],
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    /// Stamps the open expiry event of a grant with the moment it came back.
+    pub async fn mark_expiry_renewed(
+        &self,
+        subscription_id: Uuid,
+        env: &Env,
+        by: &str,
+    ) -> Result<u64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let done = client
+            .execute(
+                r#"
+                UPDATE access_expiry_events
+                   SET renewed_at = now(), renewed_by = $3
+                 WHERE subscription_id = $1 AND env = $2 AND renewed_at IS NULL
+                "#,
+                &[&subscription_id, &env.to_string(), &by],
+            )
+            .await?;
+
+        Ok(done)
+    }
+
+    /// Access metrics for one calendar day (server timezone, MSK on prod).
+    ///
+    /// `expired_lost` are paid terms that ran out and were not renewed by the
+    /// end of that day; `expired_renewed` are the ones that came back. Both are
+    /// counted by `expired_at`, not by the current grant state — a renewal
+    /// clears `revoked_at` on the grant, so only this table remembers it.
+    pub async fn expiry_metrics(&self, day: chrono::NaiveDate) -> Result<ExpiryMetrics> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_one(
+                r#"
+                SELECT COUNT(*)::BIGINT AS expired,
+                       COUNT(*) FILTER (WHERE renewed_at IS NULL)::BIGINT AS lost,
+                       COUNT(*) FILTER (WHERE renewed_at IS NOT NULL)::BIGINT AS renewed
+                  FROM access_expiry_events
+                 WHERE expired_at >= $1::date
+                   AND expired_at <  ($1::date + interval '1 day')
+                "#,
+                &[&day],
+            )
+            .await?;
+
+        Ok(ExpiryMetrics {
+            day: day.to_string(),
+            expired: row.get("expired"),
+            expired_lost: row.get("lost"),
+            expired_renewed: row.get("renewed"),
+        })
     }
 
     // ------------------------------------------------------------ env blocks
@@ -1564,7 +1676,27 @@ impl PgPeers {
                   -- max()+1: two accounts created at the same time must not get
                   -- the same shard, and a revoked one must not be handed out
                   -- again while its nodes still exist.
-                  CREATE SEQUENCE IF NOT EXISTS selfhosted_shard_seq START WITH 1;",
+                  CREATE SEQUENCE IF NOT EXISTS selfhosted_shard_seq START WITH 1;
+                  -- Append-only history of paid terms running out. A renewal
+                  -- clears `revoked_at`/`revoked_reason` on the grant, so after
+                  -- the fact the database cannot tell an expired-and-renewed
+                  -- customer from one who never lapsed. This row keeps that
+                  -- fact: written when the clock closes a grant, stamped when
+                  -- the same grant is revived.
+                  CREATE TABLE IF NOT EXISTS access_expiry_events (
+                      id              bigserial PRIMARY KEY,
+                      subscription_id uuid        NOT NULL,
+                      env             text        NOT NULL,
+                      plan            text,
+                      expired_at      timestamptz NOT NULL DEFAULT now(),
+                      renewed_at      timestamptz,
+                      renewed_by      text
+                  );
+                  CREATE INDEX IF NOT EXISTS access_expiry_events_by_day
+                      ON access_expiry_events (expired_at);
+                  CREATE INDEX IF NOT EXISTS access_expiry_events_open
+                      ON access_expiry_events (subscription_id, env)
+                      WHERE renewed_at IS NULL;",
             )
             .await?;
 
