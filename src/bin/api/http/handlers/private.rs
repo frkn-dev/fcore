@@ -359,13 +359,15 @@ pub(crate) fn subscription_from_personal_env(env: &Env) -> Option<Uuid> {
     Uuid::parse_str(suffix).ok()
 }
 
-/// Env whose nodes belong to this account: a regular account owns nodes on its
-/// personal env, a premium account owns them on its premium env instead. Asking
-/// for the personal env of a premium subscription returns nothing, which is why
-/// the cabinet servers card used to hide itself for premium accounts.
+/// Env whose nodes belong to this account's **own** (self-hosted) servers.
+///
+/// Deliberately personal-only: a premium slot is a managed server, not a node
+/// the user runs, and the cabinet has a separate premium block for it. Letting
+/// the premium env through here made the slot show up under «Собственные
+/// Серверы» — the user saw a rented slot as if he had installed it himself.
 fn owned_env<S: SubscriptionOperations>(sub: &S, subscription_id: Uuid) -> Env {
     sub.scope_env()
-        .filter(|env| env.is_personal() || env.is_premium())
+        .filter(|env| env.is_personal())
         .cloned()
         .unwrap_or_else(|| personal_env(subscription_id))
 }
@@ -571,7 +573,7 @@ where
         if let Err(e) = memory
             .db
             .sub()
-            .set_premium_fields(&subscription_id, Some(&legacy), existing_token.as_deref())
+            .set_premium_fields(&subscription_id, Some(&legacy), existing_token.as_deref(), None)
             .await
         {
             tracing::error!("private: cannot record legacy scope {}: {}", legacy, e);
@@ -582,19 +584,30 @@ where
     // No shard yet: this is where an own-node account is born. `sfNNNN` comes
     // from a sequence, so two accounts registering at the same moment cannot
     // collide, and a number is never reused — its nodes may still be running.
+    //
+    // The number is only *reserved* here: `scope_env` stays untouched until a
+    // node actually registers with this token (see `private_node_handler`).
+    // Writing it at mint time moved the whole account onto an empty shard the
+    // moment a customer clicked «свой сервер» and closed the page — the shared
+    // cards he paid for disappeared while no node existed to replace them.
+    // A repeat mint reuses the scope of a token that is still active, so one
+    // account never burns several shard numbers.
+    if let Some(reused) = memory
+        .db
+        .install_token()
+        .active_scope(&subscription_id)
+        .await
+        .map_err(|_| http::internal_error("failed to read install tokens"))?
+    {
+        return Ok(reused);
+    }
+
     let personal = memory
         .db
         .peers()
         .next_selfhosted_shard()
         .await
         .map_err(|_| http::internal_error("failed to allocate a shard"))?;
-
-    memory
-        .db
-        .sub()
-        .set_premium_fields(&subscription_id, Some(&personal), existing_token.as_deref())
-        .await
-        .map_err(|_| http::internal_error("failed to set personal scope"))?;
 
     // Register the shard itself, so `shard_overview`, `env_capacity.kind` and
     // the address block allocation all know it exists. `kind = selfhosted`
@@ -613,17 +626,10 @@ where
         );
     }
 
-    {
-        let mut mem = memory.memory.write().await;
-        if let Some(sub) = mem.subscriptions.find_by_id_mut(&subscription_id) {
-            sub.set_scope_env(personal.clone());
-        }
-    }
-
     tracing::info!(
         subscription = %subscription_id,
         env = %personal,
-        "private: account got its own shard"
+        "private: shard reserved for an install token (scope not adopted yet)"
     );
 
     Ok(personal)
@@ -1335,6 +1341,33 @@ where
         Ok(Status::Ok(id)) | Ok(Status::AlreadyExist(id)) | Ok(Status::NotModified(id)) => {
             if let Ok(false) = memory.db.install_token().mark_used(token).await {
                 tracing::warn!("install token already burned after node {}", id);
+            }
+
+            // The install actually happened: this is the moment the account
+            // adopts its own shard. Doing it at mint time moved a customer off
+            // his paid shared cards just for opening the installer page.
+            if let Err(e) = memory
+                .db
+                .sub()
+                .set_premium_fields(
+                    &row.subscription_id,
+                    Some(&row.scope_env),
+                    None,
+                    None,
+                )
+                .await
+            {
+                tracing::error!(
+                    subscription = %row.subscription_id,
+                    env = %row.scope_env,
+                    error = %e,
+                    "private: node registered but scope was not adopted"
+                );
+            } else {
+                let mut mem = memory.memory.write().await;
+                if let Some(sub) = mem.subscriptions.find_by_id_mut(&row.subscription_id) {
+                    sub.set_scope_env(row.scope_env.clone());
+                }
             }
 
             let node_token = format!("node_{}_{}", id.as_simple(), Uuid::new_v4().simple());

@@ -10,8 +10,8 @@ use fcore::http::{
     helpers as http,
     response::{
         ConnectionInfo, EnvInfo, EnvTrafficHistoryBucket, EnvTrafficInfo, Instance, ScopeInfo,
-        ScopeKind, SharedSubInfo, SubscriptionResponse, SubscriptionTrafficHistoryResponse,
-        TrafficHistoryBucket,
+        ScopeKind, ScopeNode, SharedSubInfo, SubscriptionResponse,
+        SubscriptionTrafficHistoryResponse, TrafficHistoryBucket,
     },
     ResponseMessage,
 };
@@ -483,6 +483,8 @@ where
     let limit_bytes = limit.unwrap_or(0);
     let plan_kind = sub.plan_kind();
     let product = sub.product();
+    // Blocked by support: the cabinet must not offer to buy anything on it.
+    let is_deleted = sub.is_deleted();
     let created_at = sub.created_at();
     let sub_id = sub.id();
     let expires = sub.expires_at();
@@ -533,6 +535,21 @@ where
     // protos the scope's nodes actually expose (union over the env's
     // inbounds).
     let scope = sub.scope_env().map(|env| {
+        let nodes: Vec<fcore::http::response::ScopeNode> = mem
+            .nodes
+            .get_by_env(env)
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .map(|n| fcore::http::response::ScopeNode {
+                        hostname: n.hostname.clone(),
+                        address: n.address.to_string(),
+                        country: n.country.clone(),
+                        status: format!("{:?}", n.status),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut protos: Vec<Tag> = mem
             .nodes
             .get_by_env(env)
@@ -550,6 +567,7 @@ where
             env: env.clone(),
             protos,
             premium_until: sub.premium_until(),
+            nodes,
         }
     });
 
@@ -564,6 +582,10 @@ where
                 .collect()
         })
         .unwrap_or_default();
+
+    // Read before the guard is dropped: the premium block below is built
+    // after the database round-trips and needs the slot's term.
+    let premium_until_of_sub = sub.premium_until();
 
     drop(mem);
 
@@ -721,6 +743,93 @@ where
         .iter()
         .map(|info| (info.env.to_string(), info.uplink + info.downlink))
         .collect();
+
+    // Premium slot: derived from the subscription's **live premium grant**, not
+    // from `scope_env`.
+    //
+    // `scope_env` is one field, so an account that runs its own node *and* rents
+    // a slot can only record one of them there — the cabinet then showed the own
+    // node and silently dropped the slot, while `/v1/locations` kept serving its
+    // cards. The grant is the authority on whether a slot is held.
+    let premium = {
+        let now = Utc::now();
+        // The grant carries the slot's own term; `premium_until` on the
+        // subscription is the copy the old attach path never wrote, so it is
+        // only the fallback when the grant has no end date.
+        let slot = grants
+            .iter()
+            .filter(|grant| grant.env.is_premium())
+            .filter(|grant| grant.expires_at.map(|end| end > now).unwrap_or(true))
+            .map(|grant| (grant.env.clone(), grant.expires_at))
+            .next();
+
+        match slot {
+            None => None,
+            Some((env, grant_until)) => {
+                let mem = memory.memory.read().await;
+                let nodes: Vec<ScopeNode> = mem
+                    .nodes
+                    .get_by_env(&env)
+                    .map(|nodes| {
+                        nodes
+                            .iter()
+                            .map(|n| ScopeNode {
+                                hostname: n.hostname.clone(),
+                                address: n.address.to_string(),
+                                country: n.country.clone(),
+                                status: format!("{:?}", n.status),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut protos: Vec<Tag> = mem
+                    .nodes
+                    .get_by_env(&env)
+                    .map(|nodes| {
+                        nodes
+                            .iter()
+                            .flat_map(|n| n.inbounds.keys().copied())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                protos.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+                protos.dedup();
+                Some(ScopeInfo {
+                    kind: ScopeKind::Premium,
+                    env,
+                    protos,
+                    premium_until: grant_until.or(premium_until_of_sub),
+                    nodes,
+                })
+            }
+        }
+    };
+
+    // A spent volume package, stated by the api instead of inferred by the UI.
+    // Three ways to be spent, because the two planes mark it differently:
+    //   * the meter reached the quota (both planes);
+    //   * the v1 sweep soft-deleted the connections (`deleted_reason`);
+    //   * the v2 sweep revoked the grant with reason `quota`.
+    // The last two also cover a package whose traffic rows are gone — without
+    // them the cabinet would show a fresh balance on a package the user burned.
+    let cut_v1 = match memory.db.conn().deleted_reasons_for_subscription(&sub_id).await {
+        Ok(rows) => rows
+            .iter()
+            .any(|(_, reason)| reason.as_deref() == Some(crate::sync::tasks::DELETE_REASON_TRAFFIC_EXHAUSTED)),
+        Err(e) => {
+            tracing::warn!("Deletion reasons read failed for sub {}: {}", sub_id, e);
+            false
+        }
+    };
+    let cut_v2 = match memory.db.peers().quota_revoked_envs(sub_id).await {
+        Ok(envs) => !envs.is_empty(),
+        Err(e) => {
+            tracing::warn!("Quota-revoked grants read failed for sub {}: {}", sub_id, e);
+            false
+        }
+    };
+    let traffic_exhausted = plan_kind.to_string() == "lite"
+        && (limit.map(|l| l > 0 && used_bytes >= l).unwrap_or(false) || cut_v1 || cut_v2);
     let mut purchasable = HashMap::new();
     for plan in crate::plans::SELLABLE {
         purchasable.insert(
@@ -764,6 +873,7 @@ where
         plans,
         shared_subs,
         scope,
+        premium,
         // A user account of a selfhosted owner: the cabinet shows the badge
         // and never offers the install-token button (the api answers 403).
         is_child: parent_id.is_some(),
@@ -772,7 +882,9 @@ where
         own_nodes_limit,
         parent_id,
         plane,
+        is_deleted,
         v2_since,
+        traffic_exhausted,
     };
 
     Ok(Box::new(warp::reply::json(&sub_resp)))
@@ -1677,11 +1789,14 @@ mod tests {
             plans: Vec::new(),
             shared_subs: Vec::new(),
             scope: None,
+            premium: None,
             is_child: false,
             own_nodes_limit: 0,
             parent_id: None,
             plane: "v1".to_string(),
+            is_deleted: false,
             v2_since: None,
+            traffic_exhausted: false,
         };
 
         let value = serde_json::to_value(&response).unwrap();

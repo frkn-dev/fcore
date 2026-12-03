@@ -51,10 +51,19 @@ pub struct GatewayLabels {
     pub speed: String,
 }
 
+/// Name of the plan our product actually sells. We ship a single plan, so
+/// "premium" was a leftover from the fork: nothing distinguishes it from a
+/// non-premium tier. `service_type` keeps its historical value for clients
+/// older than 4.8.14.186 that compare the token literally; new clients read
+/// `plan` first and fall back to `service_type` when it is absent.
+pub const ACCESS_PLAN: &str = "frkn-access";
+
 #[derive(Debug, Serialize)]
 pub struct GatewayService {
     #[serde(rename = "service_type")]
     pub service_type: String,
+    #[serde(rename = "plan")]
+    pub plan: String,
     #[serde(rename = "service_protocol")]
     pub service_protocol: String,
     #[serde(rename = "service_info")]
@@ -312,6 +321,10 @@ pub struct GatewayConfigResponse {
     pub service_protocol: Option<String>,
     #[serde(rename = "service_type", skip_serializing_if = "Option::is_none")]
     pub service_type: Option<String>,
+    /// Same plan name as /v1/services carries, so the config response alone is
+    /// enough to render the card. Absent for old servers.
+    #[serde(rename = "plan", skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     /// All entry IPs of the chosen node as plain IP strings (first =
     /// primary); the client picks/rotates addresses itself. Absent for
     /// single-address nodes so old clients see the old shape.
@@ -1590,7 +1603,7 @@ where
     let countries = available_countries_from_connections(&connections);
 
     let info = GatewayServiceInfo {
-        name: "FRKN Premium".to_string(),
+        name: "FRKN".to_string(),
         price: labels.price.clone(),
         speed: labels.speed.clone(),
         timelimit: "0".to_string(),
@@ -1598,12 +1611,13 @@ where
     };
     let description = GatewayServiceDescription {
         description: "Privacy is our Religion".to_string(),
-        card_description: "FRKN Premium — обход блокировок".to_string(),
+        card_description: "FRKN — безопасный доступ".to_string(),
         features: "No logs, unlimited traffic, VLESS and AmneziaWG protocols".to_string(),
     };
 
     let services = vec![GatewayService {
         service_type: "amnezia-premium".to_string(),
+        plan: ACCESS_PLAN.to_string(),
         service_protocol: "vless".to_string(),
         service_info: info,
         service_description: description,
@@ -1731,7 +1745,7 @@ where
         active_device_count: active_devices,
         max_device_count: 5,
         subscription_end_date,
-        subscription_description: "FRKN Premium subscription".to_string(),
+        subscription_description: "FRKN subscription".to_string(),
         issued_configs,
         support_info: GatewaySupportInfo {
             email: "support@frkn.org".to_string(),
@@ -1909,7 +1923,7 @@ where
             continue;
         }
         // An explicitly requested connection decides its own protocol — the
-        // merged "FRKN Premium" card carries connections of both protocols.
+        // merged "FRKN" card carries connections of both protocols.
         if let Some(requested_id) = params.connection_id {
             if conn_id != requested_id {
                 continue;
@@ -2181,6 +2195,7 @@ where
         country_name: None,
         service_protocol: None,
         service_type: None,
+        plan: Some(ACCESS_PLAN.to_string()),
         node_ips,
         node_ports,
         node_weights,
@@ -2876,6 +2891,7 @@ mod tests {
             user_country_code: None,
             services: vec![GatewayService {
                 service_type: "amnezia-premium".into(),
+                plan: ACCESS_PLAN.into(),
                 service_protocol: "vless".into(),
                 service_info: GatewayServiceInfo {
                     name: "Premium".into(),
@@ -3356,6 +3372,7 @@ mod tests {
             country_name: Some("FI".to_string()),
             service_protocol: Some("awg".to_string()),
             service_type: Some(share::SHARE_SERVICE_TYPE.to_string()),
+            plan: Some(ACCESS_PLAN.to_string()),
             node_ips: Some(vec!["78.17.28.66".to_string(), "78.17.28.67".to_string()]),
             node_ports: Some(BTreeMap::from([("78.17.28.66".to_string(), 443u16)])),
             speedtest_url: None,
@@ -3370,6 +3387,9 @@ mod tests {
         assert_eq!(v["service_protocol"], "awg");
         assert_eq!(v["service_type"], "amnezia-premium");
         assert_eq!(v["api_config"]["service_type"], "amnezia-premium");
+        // The plan travels next to the historical token: new clients read
+        // `plan`, old ones keep comparing `service_type`.
+        assert_eq!(v["plan"], "frkn-access");
         assert_eq!(
             v["node_ips"],
             serde_json::json!(["78.17.28.66", "78.17.28.67"])
@@ -3387,6 +3407,7 @@ mod tests {
             country_name: None,
             service_protocol: None,
             service_type: None,
+            plan: Some(ACCESS_PLAN.to_string()),
             node_ips: None,
             node_ports: None,
             speedtest_url: None,

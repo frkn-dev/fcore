@@ -130,6 +130,32 @@ pub struct PeerPrepareRequest {
     pub pools: Option<Vec<String>>,
 }
 
+/// `POST /v1/peers/resync` — «I cannot connect: announce my tunnel again».
+///
+/// The client calls this after a failed handshake, before it gives up. The
+/// tunnel usually exists: the api has the row, the client has the config, and
+/// the node that must serve it never applied the announcement (a missed
+/// `peers-update`, a restart before the subscriber was attached). Re-publishing
+/// is idempotent on the node — it inserts into the mirror and reconciles the
+/// interface by diff — so a repeated call costs one bus message per pool.
+///
+/// A key with no live tunnel answers `404 peer_not_found`: the client then asks
+/// `POST /v1/peers/prepare` for a real allocation instead of retrying a tunnel
+/// that does not exist.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PeerResyncRequest {
+    pub subscription_id: Uuid,
+    /// Recorded by the caller for support; the tunnel is found by the key.
+    #[serde(default)]
+    pub device_uid: Option<Uuid>,
+    pub public_key: String,
+    /// Only these pools (`<shard>:<pool>`); every live tunnel of the key when
+    /// absent. The client passes the pool it is about to dial, so one broken
+    /// pool does not re-announce the whole account.
+    #[serde(default)]
+    pub pools: Option<Vec<String>>,
+}
+
 /// `POST /v1/peers/list` — the reconnect case: which tunnels exist.
 #[derive(Clone, Debug, Deserialize)]
 pub struct PeerListRequest {
@@ -2230,6 +2256,127 @@ where
     json_reply(200, "peers prepared", prepare_body(&prepared, &skipped))
 }
 
+/// Whether a live peer row is one the resync request asked for.
+///
+/// `None` (no `pools` in the body) matches every row of the key: the client that
+/// does not know which pool broke still gets its whole set repeated, and a
+/// repeated announcement is idempotent on the node.
+fn resync_matches(row: &PeerRow, requested: Option<&HashSet<String>>) -> bool {
+    match requested {
+        None => true,
+        Some(wanted) => {
+            let handle = match row.pool.as_deref() {
+                Some(pool) => format!("{}:{}", row.env, pool),
+                None => row.env.to_string(),
+            };
+            wanted.contains(&handle)
+        }
+    }
+}
+
+/// `POST /v1/peers/resync`
+///
+/// Re-announce the tunnels this key already owns. The database is not touched:
+/// nothing is created, nothing is revoked, the only effect is a `peers-update`
+/// message per pool (and, for an account-owned shard, the same unicast
+/// `peers-init` the registration path sends).
+pub async fn post_peers_resync_handler<N, C, S>(
+    req: PeerResyncRequest,
+    memory: MemSync<N, C, S>,
+) -> Box<dyn warp::Reply>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
+    MemSync<N, C, S>: SyncOp<N, C, S>,
+    S: From<Subscription>,
+{
+    if !peers::is_valid_public_key(&req.public_key) {
+        return refusal_reply(Refusal::BadPublicKey);
+    }
+
+    {
+        let mem = memory.memory.read().await;
+        match mem.subscriptions.find_by_id(&req.subscription_id) {
+            Some(sub) if !sub.is_deleted() => {}
+            _ => return refusal_reply(Refusal::NoSubscription),
+        }
+    }
+
+    // `<shard>:<pool>` is the handle the client already uses for `prepare`.
+    let requested: Option<HashSet<String>> = req.pools.as_ref().map(|pools| {
+        pools
+            .iter()
+            .map(|pool| pool.trim().to_string())
+            .filter(|pool| !pool.is_empty())
+            .collect()
+    });
+
+    let rows: Vec<PeerRow> = {
+        let mem = memory.memory.read().await;
+        mem.peers_state
+            .peers
+            .live()
+            .into_iter()
+            .filter(|row| row.subscription_id == req.subscription_id)
+            .filter(|row| row.public_key == req.public_key)
+            .filter(|row| resync_matches(row, requested.as_ref()))
+            .collect()
+    };
+
+    if rows.is_empty() {
+        // The tunnel does not exist: re-announcing nothing would leave the
+        // client retrying a config the shard never had. `prepare` is the call
+        // that allocates one, and the client falls back to it.
+        tracing::info!(
+            "peers: resync asked for a key with no live tunnel (subscription {}, pools {:?})",
+            req.subscription_id,
+            requested
+        );
+        return refusal_reply(Refusal::PeerNotFound);
+    }
+
+    for row in &rows {
+        publish_peer(&memory, fcore::Action::Create, row).await;
+    }
+
+    let published: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "peer_id": row.id,
+                "env": row.env.to_string(),
+                "pool": row.pool,
+                "address": row.address,
+                "proto": row.proto.to_string(),
+            })
+        })
+        .collect();
+
+    tracing::info!(
+        "peers: resync re-announced {} tunnel(s) of subscription {} (pools {:?}, device {})",
+        rows.len(),
+        req.subscription_id,
+        requested,
+        req.device_uid
+            .map(|uid| uid.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
+
+    json_reply(
+        200,
+        "peers re-announced",
+        serde_json::json!({ "published": rows.len(), "peers": published }),
+    )
+}
+
 /// `POST /v1/peers/list`
 pub async fn get_peers_handler<N, C, S>(
     req: PeerListRequest,
@@ -3389,15 +3536,29 @@ where
         );
     };
 
-    let exists = {
+    let (exists, deleted) = {
         let mem = memory.memory.read().await;
-        mem.subscriptions.find_by_id(&subscription_id).is_some()
+        match mem.subscriptions.find_by_id(&subscription_id) {
+            Some(sub) => (true, sub.is_deleted()),
+            None => (false, false),
+        }
     };
     if !exists {
         return json_reply(
             404,
             "subscription not found",
             serde_json::json!({ "error": "subscription_not_found" }),
+        );
+    }
+
+    // A blocked row is not for sale and must not be fulfilled: the gateway
+    // already refuses the sale, and a webhook that lands late (the buyer paid
+    // just before the block) must not resurrect the access either.
+    if deleted {
+        return json_reply(
+            409,
+            "subscription is blocked",
+            serde_json::json!({ "error": "subscription_blocked" }),
         );
     }
 
@@ -3790,6 +3951,31 @@ mod tests {
 
         // A tunnel from before `peers.pool` existed has no card to name.
         assert!(peer_view(&peer_row(None)).card_id.is_none());
+    }
+
+    /// Resync answers with the tunnels of the key it was asked about: no pool
+    /// filter means every pool (the client that does not know which one broke),
+    /// a filter means exactly the handles named — a pool it does not hold is not
+    /// silently widened to the whole account.
+    #[test]
+    fn resync_filter_names_the_pools_it_will_announce() {
+        let eu = peer_row(Some("eu"));
+        let prem = peer_row(Some("prem"));
+        let legacy = peer_row(None);
+
+        // No filter: everything the key owns.
+        assert!(resync_matches(&eu, None));
+        assert!(resync_matches(&prem, None));
+        assert!(resync_matches(&legacy, None));
+
+        let wanted: HashSet<String> = ["0001:eu".to_string()].into_iter().collect();
+        assert!(resync_matches(&eu, Some(&wanted)));
+        assert!(!resync_matches(&prem, Some(&wanted)));
+        // A row from before pools existed is its env, not `<env>:None`.
+        assert!(!resync_matches(&legacy, Some(&wanted)));
+
+        let env_only: HashSet<String> = ["0001".to_string()].into_iter().collect();
+        assert!(resync_matches(&legacy, Some(&env_only)));
     }
 
     fn keyed_row(pool: Option<&str>, public_key: &str, address: &str) -> PeerRow {

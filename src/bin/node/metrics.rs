@@ -327,6 +327,33 @@ where
     C: ConnectionBaseOperations + Send + Sync + Clone + 'static,
 {
     #[allow(dead_code)]
+    /// How many tunnels of `tag` this node currently believes it must hold.
+    ///
+    /// The mirror is the api's desired set as this node understood it: an
+    /// authoritative `peers-init` on registration or a live `peers-update`
+    /// message. A node that missed one of those serves a subset of the pool,
+    /// and the client symptom is «this node does not answer a handshake» —
+    /// indistinguishable from a blocked path. Publishing the count lets the api
+    /// see the gap and re-announce the set to this node only.
+    ///
+    /// Zero is a real answer on purpose (a node that was announced nothing),
+    /// and the api compares it with what it has live.
+    pub(crate) async fn collect_peer_mirror_count(&self, tag: Tag, proto_label: &str) {
+        let count = {
+            let mirror = self.peers.read().await;
+            mirror.values().filter(|peer| peer.tag == tag).count()
+        };
+        let mut metric_tags = self.node.get_base_tags();
+        metric_tags.insert("proto".to_string(), proto_label.to_string());
+        self.metrics.push(
+            self.node.uuid,
+            "peers.mirror.count",
+            count as f64,
+            metric_tags,
+        );
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn collect_peer_metrics(&self, tag: Tag, proto_label: &str) {
         use base64::Engine;
 

@@ -391,6 +391,7 @@ impl PgSubscription {
         sub_id: &uuid::Uuid,
         scope_env: Option<&Env>,
         premium_token: Option<&str>,
+        premium_until: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Subscription> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
@@ -403,11 +404,15 @@ impl PgSubscription {
                 UPDATE subscriptions
                 SET scope_env = $1,
                     premium_token = $2,
-                    updated_at = $3
-                WHERE id = $4
+                    -- COALESCE: attaching a slot without a term keeps the one
+                    -- already recorded, so a re-attach never wipes the date the
+                    -- cabinet shows.
+                    premium_until = COALESCE($3, premium_until),
+                    updated_at = $4
+                WHERE id = $5
                 RETURNING *
                 "#,
-                &[&scope_env_str, &premium_token, &now, sub_id],
+                &[&scope_env_str, &premium_token, &premium_until, &now, sub_id],
             )
             .await?;
 

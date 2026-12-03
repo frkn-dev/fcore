@@ -31,6 +31,7 @@
 | `POST /v1/locations` | `{subscription_id}` | `{access: [...], pools: [...]}` |
 | `POST /v1/peers` | `{subscription_id, device_uid, device_name?, card_id, public_key?, label?}` (ручной/админский вариант: `env`+`proto` вместо `card_id`) | `{peer: PeerView, support_tag, pools: [...]}` |
 | `POST /v1/peers/prepare` | `{subscription_id, device_uid, public_key, device_name?, platform?, pools?: ["<shard>:<pool>", …]}` | `{prepared: [PreparedPeer], skipped: [{card_id, reason}]}` |
+| `POST /v1/peers/resync` | `{subscription_id, public_key, device_uid?, pools?: ["<shard>:<pool>", …]}` | `{published: N, peers: [{peer_id, env, pool, address, proto}]}`; `404 peer_not_found`, когда у ключа нет живого туннеля |
 | `POST /v1/peers/list` | `{subscription_id, device_uid?}` | `{peers: [PeerView]}` |
 | `POST /v1/peers/delete` | `{subscription_id, peer_id}` | `{status: "ok"}` |
 | `POST /v1/devices/list` | `{subscription_id}` | `{devices: [DeviceView]}` |
@@ -110,6 +111,34 @@ handle возвращается в `skipped` с `reason: "unknown_pool"`.
    "db"` (конфликт адреса/ключа ретраится со следующим свободным адресом), остальные пишутся.
 6. В отличие от `POST /v1/peers`, общий HTTP-статус 200 даже когда часть пулов пропущена;
    причину каждого смотреть в `skipped[].reason`.
+
+### `POST /v1/peers/resync` — «не подключается, повтори объявление»
+
+Нода отвечает на handshake только тому пиру, которого знает. Пир при этом обычно **есть**:
+строка живая в базе, конфиг у клиента на руках — а конкретная нода сообщение не применила
+(slow-joiner при старте, пропущенный `peers-update`, рестарт до подписки на топик). Снаружи
+это выглядит как «сервер не отвечает», ровно как заблокированный канал, и на устройстве их
+не различить.
+
+`prepare` этот случай не лечит: для живого пира он отвечает `Decision::Existing` — из базы, без
+публикации в ноды. Поэтому клиент после неудачного handshake зовёт `resync`.
+
+```json
+{ "subscription_id": "…", "public_key": "<base64 X25519>", "device_uid": "…",
+  "pools": ["0001:eu"] }
+```
+
+- База не меняется: ничего не создаётся и не отзывается. Эффект — `peers-update` на каждый пул
+  (для personal-шарда — тот же unicast `peers-init`, что при регистрации ноды).
+- `pools` необязателен: без него повторяются все живые туннели ключа.
+- Ответ: `{published: N, peers: [{peer_id, env, pool, address, proto}]}`.
+- `404 peer_not_found` — у ключа нет живого туннеля: клиент идёт в `prepare`, который выделит адрес.
+- Идемпотентно на ноде: пир кладётся в mirror, интерфейс сверяется диффом, повтор ничего не ломает.
+
+Вторая половина механизма — серверная: нода публикует гейдж `peers.mirror.count{proto}`, а задача
+api `resync_node_peers` (раз в 2 минуты, не чаще раза в 10 минут на ноду) сравнивает его с числом
+живых строк `(env, pool, proto)` и переопубликовывает набор той ноде, у которой меньше. Так
+чинится и тот юзер, который ещё не пожаловался.
 
 `DeviceView`: `{id, device_uid, device_name, support_tag, created_at, rotated_at}`.
 

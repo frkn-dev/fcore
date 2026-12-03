@@ -202,6 +202,20 @@ pub fn grant_is_active(grant: &AccessRow, used_bytes: i64, now: DateTime<Utc>) -
     }
 }
 
+/// Does the subscription hold a live time plan (standard) right now?
+///
+/// The traffic-limit enforcer reads the legacy `subscriptions` row, where a
+/// customer who started on Super Duper and later bought Standard still looks
+/// like `plan_kind=lite` with a 1 GiB cap. Entitlement lives in the grants,
+/// not in that row, so a live Standard grant must stop the enforcer from
+/// deleting the connections he paid for. Standard is sold by time and carries
+/// no traffic limit; `None` there means unlimited.
+pub fn holds_live_standard(grants: &[&AccessRow], now: DateTime<Utc>) -> bool {
+    grants
+        .iter()
+        .any(|grant| grant.plan.as_deref() == Some(STANDARD) && grant_is_active(grant, 0, now))
+}
+
 /// Per-plan view for the cabinet and the app.
 ///
 /// Both sold plans are always listed (`active: false` for the one not bought
@@ -328,6 +342,26 @@ mod tests {
             limit_bytes: None,
             used_bytes: 0,
         }
+    }
+
+    #[test]
+    fn a_live_standard_grant_protects_a_legacy_lite_row() {
+        let now = Utc::now();
+        // He bought Standard while his row still says `lite` with 1 GiB:
+        // the enforcer must leave him alone.
+        let paid = grant(STANDARD, Env::Ru, Some(now + Duration::days(31)), None);
+        assert!(holds_live_standard(&[&paid], now));
+
+        // An expired Standard grant protects nothing.
+        let ran_out = grant(STANDARD, Env::Ru, Some(now - Duration::days(1)), None);
+        assert!(!holds_live_standard(&[&ran_out], now));
+
+        // A Super Duper grant is a quota, not a licence to ignore the cap.
+        let pack = grant(LITE, Env::Wl, None, Some(GIB));
+        assert!(!holds_live_standard(&[&pack], now));
+
+        // Both at once: the time plan wins.
+        assert!(holds_live_standard(&[&pack, &paid], now));
     }
 
     #[test]

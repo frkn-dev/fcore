@@ -100,6 +100,36 @@ impl PgInstallToken {
         Ok(row.get(0))
     }
 
+    /// Scope of an install token that is still usable, if the account has one.
+    ///
+    /// A shard number is reserved when the token is minted but the account is
+    /// not moved onto it until a node registers. A second mint (the customer
+    /// re-opens the installer page) must land on the same shard, not burn a
+    /// new number and leave the first one dangling.
+    pub async fn active_scope(&self, subscription_id: &uuid::Uuid) -> Result<Option<Env>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+        let now = Utc::now();
+
+        let row = client
+            .query_opt(
+                r#"
+                SELECT scope_env FROM install_tokens
+                WHERE subscription_id = $1
+                  AND used_at IS NULL
+                  AND revoked_at IS NULL
+                  AND expires_at > $2
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+                &[subscription_id, &now],
+            )
+            .await?;
+
+        Ok(row
+            .and_then(|row| row.get::<_, String>(0).parse::<Env>().ok()))
+    }
+
     pub async fn create(
         &self,
         token: &str,

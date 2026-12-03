@@ -352,6 +352,17 @@ impl AccessStore {
             .unwrap_or_default()
     }
 
+    /// Every live grant in the hot copy, with the subscription that holds it.
+    ///
+    /// Admin views (the premium inventory) need the whole picture at once: the
+    /// slot's term lives on the grant, and asking per subscription would be N
+    /// queries for one page.
+    pub fn iter_all(&self) -> impl Iterator<Item = (&Uuid, &AccessRow)> {
+        self.by_key
+            .iter()
+            .map(|((subscription_id, _env), row)| (subscription_id, row))
+    }
+
     pub fn is_empty_for(&self, subscription_id: &Uuid) -> bool {
         self.by_sub
             .get(subscription_id)

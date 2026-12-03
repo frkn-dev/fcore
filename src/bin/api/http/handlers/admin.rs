@@ -688,6 +688,11 @@ where
 #[derive(Debug, Deserialize)]
 pub struct AdminAssignPremiumRequest {
     pub env: Env,
+    /// Term of the slot. Omitted (the common case) means «same as the
+    /// subscription»: the cabinet shows the premium date separately, and a slot
+    /// without a date is exactly the bug that made «когда истекает» empty.
+    #[serde(default)]
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -811,6 +816,10 @@ where
     let premium_token = format!("prem_{}", uuid::Uuid::new_v4().simple());
 
     let env = req.env.clone();
+    // The slot's term defaults to the subscription's own expiry: the cabinet
+    // shows the premium date as a separate line, and a slot attached without
+    // one leaves the user with no answer to «когда истекает».
+    let mut premium_until = req.until;
     {
         let mut mem = memory.memory.write().await;
         let sub = match mem.subscriptions.find_by_id_mut(&subscription_id) {
@@ -822,14 +831,23 @@ where
                 )))
             }
         };
+        if premium_until.is_none() {
+            premium_until = sub.expires_at();
+        }
         sub.set_scope_env(env.clone());
         sub.set_premium_token(premium_token.clone());
+        sub.set_premium_until(premium_until);
     }
 
     if let Err(e) = memory
         .db
         .sub()
-        .set_premium_fields(&subscription_id, Some(&env), Some(&premium_token))
+        .set_premium_fields(
+            &subscription_id,
+            Some(&env),
+            Some(&premium_token),
+            premium_until,
+        )
         .await
     {
         error!("Failed to set premium fields: {}", e);
@@ -840,7 +858,9 @@ where
     }
 
     Ok(Box::new(warp::reply::json(&serde_json::json!({
-        "premium_token": premium_token
+        "premium_token": premium_token,
+        "env": env.to_string(),
+        "premium_until": premium_until,
     }))))
 }
 

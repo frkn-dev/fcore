@@ -479,6 +479,36 @@ impl PgPeers {
         Ok(rows.iter().map(access_from_row).collect())
     }
 
+    /// Envs whose grant the api itself ended because the package ran out of
+    /// traffic. `grants()` only returns live rows, so after a quota revoke the
+    /// spent package leaves no trace there; this is how the cabinet learns a
+    /// volume plan is spent instead of seeing a fresh balance on it.
+    pub async fn quota_revoked_envs(&self, subscription_id: Uuid) -> Result<Vec<Env>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT env FROM subscription_access
+                WHERE subscription_id = $1
+                  AND revoked_at IS NOT NULL
+                  AND revoked_reason = 'quota'
+                ORDER BY env
+                "#,
+                &[&subscription_id],
+            )
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let env: String = row.get("env");
+                Env::from_str(env.as_str()).unwrap_or(Env::Custom(env))
+            })
+            .collect())
+    }
+
     pub async fn grant(&self, subscription_id: Uuid, env: &Env) -> Result<Option<AccessRow>> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;

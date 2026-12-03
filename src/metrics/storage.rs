@@ -10,6 +10,14 @@ use crate::zmq::{publisher::Publisher, topic::Topic};
 /// connection. Three metric intervals: one missed push must not look offline.
 pub const ONLINE_PEER_FRESH_MS: i64 = 180_000;
 
+/// How long a `peers.mirror.count` sample stays evidence about a node.
+///
+/// The node samples its mirror on every metrics tick (30 s), so a point older
+/// than this means the node stopped reporting, not that it holds that many
+/// peers. Reading a stale count as truth would re-announce the whole pool to a
+/// node that is merely offline.
+pub const PEER_MIRROR_FRESH_MS: i64 = 180_000;
+
 /// Identity of the tunnel a traffic series belongs to.
 ///
 /// A node publishes the same peer once per interface it sits on, so the series
@@ -672,6 +680,37 @@ impl MetricStorage {
             return None;
         }
         Some(online as f64)
+    }
+
+    /// What a node says it holds for one peer protocol (`peers.mirror.count`).
+    ///
+    /// `None` means the node publishes no such series: a build older than the
+    /// gauge, or a node that never sampled it. The caller must not read that as
+    /// «zero peers» — a false zero would re-announce the whole pool to a healthy
+    /// node on every tick.
+    ///
+    /// A stale point is `None` as well: the metric interval is 30 s, so a value
+    /// older than `PEER_MIRROR_FRESH_MS` describes a node that has stopped
+    /// reporting, and its count is not evidence about anything.
+    pub fn node_peer_mirror_count(&self, node_id: &uuid::Uuid, proto: &str) -> Option<f64> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut tags = BTreeMap::new();
+        tags.insert("proto".to_string(), proto.to_string());
+        let hashes = self.series_for(Some("peers.mirror.count"), &tags);
+        let node_map = self.inner.get(node_id)?;
+        for hash in hashes {
+            let Some(series) = node_map.get(&hash) else {
+                continue;
+            };
+            let Some(last) = series.back() else {
+                continue;
+            };
+            if now - last.timestamp > PEER_MIRROR_FRESH_MS {
+                continue;
+            }
+            return Some(last.value);
+        }
+        None
     }
 
     /// Tunnels a node reports right now, and how many of them are moving traffic.

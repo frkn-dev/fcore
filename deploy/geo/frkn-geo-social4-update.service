@@ -1,0 +1,10 @@
+[Unit]
+Description=FRKN: resolve + TLS-verify the social/media domains into social4.zone (shard 0001)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=GEO_DIR=/var/lib/frkn/geo
+ExecStart=/usr/local/lib/frkn/geo/update-ai4-zone.py --group social4 --domains /etc/frkn/geo/domains/social.txt --zone-name social4.zone
+TimeoutStartSec=900

@@ -718,10 +718,14 @@ where
         if self.awg_peers_client.is_some() {
             self.collect_peer_metrics(Tag::AmneziaPeer, "amnezia_peer")
                 .await;
+            self.collect_peer_mirror_count(Tag::AmneziaPeer, "amnezia_peer")
+                .await;
         }
         #[cfg(feature = "wireguard")]
         if self.wg_peers_client.is_some() {
             self.collect_peer_metrics(Tag::WireguardPeer, "wireguard_peer")
+                .await;
+            self.collect_peer_mirror_count(Tag::WireguardPeer, "wireguard_peer")
                 .await;
         }
     }

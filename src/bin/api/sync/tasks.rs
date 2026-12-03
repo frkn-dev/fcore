@@ -41,9 +41,15 @@ pub(crate) fn connection_restorable(
 ) -> bool {
     match deleted_reason {
         None | Some(DELETE_REASON_EXPIRED) => true,
-        Some(DELETE_REASON_TRAFFIC_EXHAUSTED) => {
-            limit_bytes.map(|limit| used_bytes < limit).unwrap_or(false)
-        }
+        Some(DELETE_REASON_TRAFFIC_EXHAUSTED) => match limit_bytes {
+            // No limit means the subscription is no longer metered: a time
+            // plan bought after the volume ran out. The reason the
+            // connections were deleted is gone, so they come back — leaving
+            // them dead made a paying Standard customer look like he had no
+            // servers at all.
+            None => true,
+            Some(limit) => used_bytes < limit,
+        },
         _ => false,
     }
 }
@@ -1050,8 +1056,10 @@ mod tests {
             99,
             limit
         ));
-        // No limit recorded: cannot prove it is under the limit, stay deleted.
-        assert!(!connection_restorable(
+        // No limit recorded: the subscription is no longer metered (it was
+        // moved onto a time plan), so the delete reason is gone and the
+        // connections come back.
+        assert!(connection_restorable(
             Some(DELETE_REASON_TRAFFIC_EXHAUSTED),
             0,
             None

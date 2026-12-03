@@ -295,8 +295,20 @@ where
     }
 
     pub async fn create_snapshot(&self) -> Result<()> {
+        // Peers first: `handle_peer_batch` takes the mirror and then the memory
+        // map, and a lock taken in the opposite order here is a deadlock waiting
+        // for a busy node.
+        let peers_empty = {
+            let mirror = self.peers.read().await;
+            mirror.is_empty()
+        };
         let memory_guard = self.memory.read().await;
-        if memory_guard.is_empty() {
+        // An empty file is only worth deleting when there is nothing to keep. A
+        // node that serves peers has no v1 connections at all, and judging it by
+        // the connection map alone deleted its peer snapshot on every write —
+        // which is why a restart of such a node came up with an empty mirror and
+        // wiped its interface until the api pushed the set again.
+        if memory_guard.is_empty() && peers_empty {
             drop(memory_guard);
             if Path::new(&self.snapshot_path).exists() {
                 async_fs::remove_file(&self.snapshot_path).await.ok();

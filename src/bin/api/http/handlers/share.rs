@@ -48,6 +48,10 @@ pub const MAX_SHARES_PER_SUBSCRIPTION: i64 = 20;
 /// server identically.
 pub(crate) const SHARE_SERVICE_TYPE: &str = "amnezia-premium";
 
+/// Plan name reported next to the service type (see `amnezia::ACCESS_PLAN`).
+/// Share recipients render the owner's card, so they get the same plan.
+pub(crate) const SHARE_PLAN: &str = super::amnezia::ACCESS_PLAN;
+
 /// Crockford base32, lowercase: 16 chars = 80 bits of CSPRNG entropy.
 const TOKEN_LEN: usize = 16;
 /// Shared-subscription tokens are UUIDs (32 hex chars, dashes stripped).
@@ -955,6 +959,7 @@ where
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             resp.service_type = Some(SHARE_SERVICE_TYPE.to_string());
+            resp.plan = Some(SHARE_PLAN.to_string());
 
             // Cheap async bookkeeping; must not block or fail the request.
             let db = memory.db.clone();

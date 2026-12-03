@@ -4,6 +4,18 @@ Cluster control plane for Xray/Shadowsocks/Hysteria2/Wireguard/Amnezia-Wireguard
 Rust, **nightly toolchain**, PostgreSQL + ZeroMQ. Binaries: `api`, `node`, `auth`, `mesh`.
 Architecture and features: `README.md`. Internals: `docs/ARCH.md`.
 
+## WORKING.md — the lock between agent sessions
+
+The repo root has `WORKING.md`: which agent is doing what right now. Several
+sessions often work in the same tree, and without this file they cut each other
+off — one commits another's WIP, the next rolls back production.
+
+- **Before a task** — read `WORKING.md`. Files/branch claimed → do not start, tell the user.
+- **Before the first edit** — add yourself to "Активные": who, MSK time, branch, files, what you do.
+- **When done** — move the block to "История" with the commit hash.
+- Never edit another agent's block. A deploy gets its own `ЭКСКЛЮЗИВ` block.
+- Build from your own worktree, not the shared tree.
+
 ## HUMANS.md — work status
 
 The repo root has `HUMANS.md`: a human-readable status file with the current branch, task, done items, next steps, and blockers.

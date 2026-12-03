@@ -100,6 +100,23 @@ where
             owners.insert(env.to_string(), (*id, sub.premium_until()));
         }
     }
+    // The term of a slot lives on its grant (`subscription_access.expires_at`):
+    // `subscriptions.premium_until` is a copy written once at attach and never
+    // moved by a renewal, so the inventory used to show stale dates. A grant
+    // wins over the copy; subscriptions remain the fallback for legacy slots
+    // that were handed out without one.
+    for (sub_id, grant) in mem.peers_state.access.iter_all() {
+        if !grant.env.is_premium() {
+            continue;
+        }
+        let entry = owners
+            .entry(grant.env.to_string())
+            .or_insert((*sub_id, None));
+        entry.0 = *sub_id;
+        if grant.expires_at.is_some() {
+            entry.1 = grant.expires_at;
+        }
+    }
 
     let mut slots = Vec::new();
     let mut expired_count = 0usize;

@@ -98,7 +98,16 @@ impl Env {
     /// account. It is not a personal env — the user does not create nodes
     /// there — but it is still theirs, so the cabinet may read its nodes.
     pub fn is_premium(&self) -> bool {
-        matches!(self, Env::Custom(name) if name.starts_with("premium"))
+        // Two spellings live in production: the legacy `custompremium-<slot>`
+        // envs (parsed as `Custom`) and the new dedicated slots named
+        // `premiumNNNN`, which are ordinary named shards (`Named`). Both are a
+        // premium slot, and the ownership checks (`owned_env`, premium
+        // inventory) must treat them the same — otherwise a slot's own node is
+        // invisible to its subscriber and the LK hides the servers card.
+        match self {
+            Env::Custom(name) | Env::Named(name) => name.starts_with("premium"),
+            _ => false,
+        }
     }
 
     /// A shard that is not one of the built-in regions. It exists only because
@@ -368,6 +377,22 @@ mod tests {
         let personal: Env = "personal1111".parse().unwrap();
         assert_eq!(personal.to_string(), "custompersonal1111");
         assert!(personal.is_personal());
+    }
+
+    #[test]
+    fn premium_slots_are_recognised_in_both_spellings() {
+        // Legacy slots live in `custompremium-<slot>` envs…
+        let legacy: Env = "custompremium-prem02-1".parse().unwrap();
+        assert!(legacy.is_premium());
+        // …and the dedicated slots are plain named shards (`premium0002`).
+        // Missing this case hid the slot's own node from `owned_env`, so the
+        // LK's servers card stayed empty for a premium subscriber.
+        let slot: Env = "premium0002".parse().unwrap();
+        assert_eq!(slot, Env::Named("premium0002".to_string()));
+        assert!(slot.is_premium());
+        // A non-premium shard must stay untouched.
+        assert!(!Env::from_str("super-duper").unwrap().is_premium());
+        assert!(!Env::Dev.is_premium());
     }
 
     #[test]

@@ -24,6 +24,17 @@ use super::{
     traffic,
 };
 
+/// Protocol label of a peer tag, as the node publishes it in
+/// `peers.mirror.count`. `None` for a tag that is not a peer protocol: those
+/// nodes do not hold a mirror for it.
+fn peer_proto_label(tag: fcore::Tag) -> Option<&'static str> {
+    match tag {
+        fcore::Tag::AmneziaPeer => Some("amnezia_peer"),
+        fcore::Tag::WireguardPeer => Some("wireguard_peer"),
+        _ => None,
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Tasks {
     async fn get_state_from_db(&self) -> Result<()>;
@@ -64,6 +75,9 @@ pub trait Tasks {
     /// Revoke live peers that were not used for `peer_idle_days`, or whose
     /// subscription/grant no longer backs them.
     async fn reap_idle_peers(&self, interval_sec: u64);
+    /// Re-announce a node's peer set when the node itself reports fewer tunnels
+    /// than the api has live for its (env, pool, protocol).
+    async fn resync_node_peers(&self, interval_sec: u64);
     async fn republish_conn_deletes(&self, interval_sec: u64);
     /// Hard-delete the connections of subscriptions that expired longer than
     /// `connection_purge_after_days` ago, with their traffic rows.
@@ -1045,6 +1059,110 @@ where
         }
     }
 
+    /// A node learns its peers from one authoritative `peers-init` at
+    /// registration and from `peers-update` messages afterwards. Both are
+    /// pub/sub: a slow joiner, a restart before the subscriber is attached, or a
+    /// bus hiccup loses one, and the node then serves a subset of its pool while
+    /// its heartbeat stays green. The client symptom is «this node does not
+    /// answer a handshake», which reads exactly like a blocked path and cannot
+    /// be told apart on the device — the user just sees a server that never
+    /// connects.
+    ///
+    /// The node publishes `peers.mirror.count` per protocol, so the gap is
+    /// visible here without asking it anything. The repair is the same
+    /// authoritative push registration performs, addressed to that one node: no
+    /// restart, no reallocation, and no message to the other nodes of the pool.
+    async fn resync_node_peers(&self, interval_sec: u64) {
+        let interval = Duration::from_secs(interval_sec.max(60));
+        // One push per node per window, not one per tick: the metric arrives
+        // every 30 s and a push carries the node's whole peer set. A node that
+        // is genuinely behind still heals once per window; a node whose gauge is
+        // lagging by a tick is not hammered.
+        let min_gap = Duration::from_secs(600);
+        let mut last_push: HashMap<uuid::Uuid, std::time::Instant> = HashMap::new();
+
+        loop {
+            let (nodes, expected) = {
+                let mem = self.sync.memory.read().await;
+                let nodes: Vec<(uuid::Uuid, Env, Option<String>, Vec<fcore::Tag>)> = mem
+                    .nodes
+                    .iter_nodes()
+                    .filter(|(_, node)| node.status.is_serving())
+                    .map(|(id, node)| {
+                        (
+                            *id,
+                            node.env.clone(),
+                            node.pool.clone(),
+                            node.inbounds
+                                .keys()
+                                .copied()
+                                .filter(|tag| tag.is_peer())
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+
+                // What the api has live, per (shard, pool, protocol): the exact
+                // set `publish_peers_init` will send for that node.
+                let mut expected: HashMap<(String, Option<String>, fcore::Tag), usize> =
+                    HashMap::new();
+                for row in mem.peers_state.peers.live() {
+                    *expected
+                        .entry((row.env.to_string(), row.pool.clone(), row.proto))
+                        .or_insert(0) += 1;
+                }
+                (nodes, expected)
+            };
+
+            for (node_id, env, pool, tags) in nodes {
+                for tag in tags {
+                    let Some(proto) = peer_proto_label(tag) else {
+                        continue;
+                    };
+                    // No gauge = an older node build: silence is not evidence of
+                    // a missing peer, and re-announcing on a guess would put a
+                    // full peer set on the bus every window.
+                    let Some(actual) = self.metrics.node_peer_mirror_count(&node_id, proto) else {
+                        continue;
+                    };
+                    let want = expected
+                        .get(&(env.to_string(), pool.clone(), tag))
+                        .copied()
+                        .unwrap_or(0);
+                    if actual as usize >= want {
+                        continue;
+                    }
+                    if let Some(last) = last_push.get(&node_id) {
+                        if last.elapsed() < min_gap {
+                            continue;
+                        }
+                    }
+
+                    warn!(
+                        "peers: node {} holds {} of {} {} tunnels of {} pool {:?} — re-announcing the set",
+                        node_id,
+                        actual as u64,
+                        want,
+                        proto,
+                        env,
+                        pool
+                    );
+                    crate::http::handlers::peers::publish_peers_init(
+                        &self.sync,
+                        node_id,
+                        &env,
+                        pool.as_deref(),
+                        &[tag],
+                    )
+                    .await;
+                    last_push.insert(node_id, std::time::Instant::now());
+                }
+            }
+
+            tokio::time::sleep(interval).await;
+        }
+    }
+
     async fn enforce_traffic_limits(&self, interval_sec: u64) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_sec));
 
@@ -1064,6 +1182,7 @@ where
             let traffic_mode_enabled = self.settings.service.traffic_mode_enabled;
             let lite_subs: Vec<(uuid::Uuid, i64, Vec<(uuid::Uuid, Connection)>)> = {
                 let mem = self.sync.memory.read().await;
+                let now = chrono::Utc::now();
                 mem.subscriptions
                     .iter()
                     .filter(|(_, sub)| {
@@ -1072,6 +1191,17 @@ where
                         }
                         sub.plan_kind() == PlanKind::Lite
                             || (traffic_mode_enabled && sub.time_expired())
+                    })
+                    // A Standard purchase buys unlimited traffic for its term.
+                    // The row can still read `lite` with the old volume cap
+                    // (the buyer started on Super Duper), so the grant is what
+                    // decides — otherwise the enforcer deletes the connections
+                    // he just paid for, every tick.
+                    .filter(|(sub_id, _)| {
+                        !crate::plans::holds_live_standard(
+                            &mem.peers_state.access.of_sub(sub_id),
+                            now,
+                        )
                     })
                     .filter_map(|(sub_id, sub)| {
                         let conns: Vec<(uuid::Uuid, Connection)> = mem

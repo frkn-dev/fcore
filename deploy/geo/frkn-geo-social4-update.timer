@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly resolve of the social/media domains (social4.zone)
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+Unit=frkn-geo-social4-update.service
+
+[Install]
+WantedBy=timers.target

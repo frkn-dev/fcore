@@ -73,6 +73,15 @@ pub struct SubscriptionResponse {
     /// Private scope of the subscription (a dedicated env serving only its
     /// owner); null for regular subscriptions.
     pub scope: Option<ScopeInfo>,
+    /// The premium slot of the subscription, taken from its **live premium
+    /// grant** rather than from `scope_env`.
+    ///
+    /// `scope_env` is a single field, so an account that runs its own node
+    /// *and* rents a slot can only record one of them there — the cabinet then
+    /// showed the own node and silently dropped the slot, although the app
+    /// still served its cards. Older backends omit the field.
+    #[serde(default)]
+    pub premium: Option<ScopeInfo>,
     /// A user account: a subscription created by a selfhosted owner
     /// (`parent_id` set). It cannot host nodes and must not see the
     /// selfhosted blocks of the cabinet. Older backends omit the field.
@@ -92,10 +101,22 @@ pub struct SubscriptionResponse {
     /// keeps working.
     #[serde(default = "default_plane")]
     pub plane: String,
+    /// The row is soft-deleted: support blocked the subscription. Its access is
+    /// gone, so nothing may be sold on it — payment-gw refuses the sale and the
+    /// cabinet must not offer one. Older backends omit the field.
+    #[serde(default)]
+    pub is_deleted: bool,
     /// When the subscription first got a v2 (peer) tunnel; `null` for a pure
     /// v1 subscription.
     #[serde(default)]
     pub v2_since: Option<DateTime<Utc>>,
+    /// A volume package (`lite`) that is out of traffic: the quota is spent or
+    /// the api already cut the subscription for exhausting it. The cabinet must
+    /// not infer this from an empty connection list — a v2 subscription has no
+    /// connections by design — so the api states it. Older backends omit the
+    /// field, which reads as `false`.
+    #[serde(default)]
+    pub traffic_exhausted: bool,
 }
 
 fn default_plane() -> String {
@@ -166,6 +187,21 @@ pub struct ScopeInfo {
     /// independently, so one banner cannot describe both.
     #[serde(default)]
     pub premium_until: Option<DateTime<Utc>>,
+    /// The scope's own nodes (address + liveness only). The cabinet renders a
+    /// premium slot from this block instead of the own-servers card, so it has
+    /// to know the entry IP without a second request.
+    #[serde(default)]
+    pub nodes: Vec<ScopeNode>,
+}
+
+/// One node of a private scope: what the cabinet shows about the server, never
+/// key material or a port the client does not already get in its card.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ScopeNode {
+    pub hostname: String,
+    pub address: String,
+    pub country: String,
+    pub status: String,
 }
 
 /// Safe projection of a connection for the subscription-info endpoint:
@@ -369,6 +405,12 @@ mod tests {
             env: Env::Custom("premiumAb12Cd34".to_string()),
             protos: vec![Tag::AmneziaWg, Tag::Hysteria2],
             premium_until: None,
+            nodes: vec![ScopeNode {
+                hostname: "sh-prem-de01-0002.beacon.frkn.org".to_string(),
+                address: "78.17.215.198/32".to_string(),
+                country: "DE".to_string(),
+                status: "Online".to_string(),
+            }],
         };
 
         let value = serde_json::to_value(&scope).unwrap();

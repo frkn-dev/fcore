@@ -2059,6 +2059,35 @@ where
                 },
             );
 
+        // POST /v1/peers/resync: «I cannot connect — announce my tunnel again».
+        // No allocation and no database write: the api re-publishes the rows the
+        // key already owns, so a node that missed the announcement heals without
+        // a restart and without touching any other user's tunnel.
+        let post_peers_resync_route = warp::post()
+            .and(warp::path!("v1" / "peers" / "resync"))
+            .and(warp::path::end())
+            .and(with_param_bool(peers_enabled))
+            .and(crypto::with_agw_decryption::<
+                peers_handlers::PeerResyncRequest,
+            >(agw_key.clone()))
+            .and(with_sync(self.sync.clone()))
+            .and_then(
+                |enabled: bool,
+                 req: peers_handlers::PeerResyncRequest,
+                 ctx: Option<AesContext>,
+                 sync: MemSync<N, C, S>| async move {
+                    if !enabled {
+                        return crypto::encrypt_gateway_reply(
+                            peers_handlers::not_enabled().into_response(),
+                            ctx,
+                        )
+                        .await;
+                    }
+                    let reply = peers_handlers::post_peers_resync_handler(req, sync).await;
+                    crypto::encrypt_gateway_reply(reply.into_response(), ctx).await
+                },
+            );
+
         let post_peers_list_route = warp::post()
             .and(warp::path!("v1" / "peers" / "list"))
             .and(warp::path::end())
@@ -2334,6 +2363,7 @@ where
 
         let peers_routes = post_peers_route
             .or(post_peers_prepare_route)
+            .or(post_peers_resync_route)
             .or(post_peers_list_route)
             .or(post_peers_delete_route)
             .or(post_devices_list_route)

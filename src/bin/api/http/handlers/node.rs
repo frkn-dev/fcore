@@ -42,7 +42,11 @@ pub(crate) fn peer_interface_addresses(node: &fcore::Node) -> Vec<(Tag, String)>
 pub(crate) fn adopted_peer_block(node: &fcore::Node) -> Option<fcore::IpAddrMask> {
     for (_, raw) in peer_interface_addresses(node) {
         if let Ok(mask) = raw.parse::<fcore::IpAddrMask>() {
-            return Some(mask);
+            // The interface address carries host bits (`10.93.0.1/16`); the
+            // block stored in `env_networks` must be canonical, or Postgres
+            // rejects it ("Value has bits set to right of mask") and the shard
+            // is left without address space — every premium slot hit this.
+            return Some(mask.network());
         }
     }
     None

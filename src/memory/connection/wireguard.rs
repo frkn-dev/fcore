@@ -213,6 +213,37 @@ impl IpAddrMask {
             IpVersion::IPv6
         }
     }
+
+    /// The block's network address: host bits cleared (`10.93.0.1/16` → `10.93.0.0/16`).
+    ///
+    /// An interface address carries host bits, and a Postgres `cidr` column
+    /// rejects that outright ("Value has bits set to right of mask"). Anything
+    /// that stores a mask as a *block* must canonicalise it first — the raw
+    /// `Display` of a host-carrying mask is not a valid CIDR.
+    pub fn network(&self) -> Self {
+        let masked = match self.address {
+            IpAddr::V4(ip) => {
+                let bits = if self.cidr == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.cidr)
+                };
+                IpAddr::V4(Ipv4Addr::from(u32::from(ip) & bits))
+            }
+            IpAddr::V6(ip) => {
+                let bits = if self.cidr == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.cidr)
+                };
+                IpAddr::V6(Ipv6Addr::from(u128::from(ip) & bits))
+            }
+        };
+        Self {
+            address: masked,
+            cidr: self.cidr,
+        }
+    }
 }
 
 impl fmt::Display for IpAddrMask {
@@ -359,6 +390,19 @@ mod tests {
 
     fn mask(s: &str) -> IpAddrMask {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn network_clears_host_bits() {
+        // A peer interface address is written with host bits; storing it in a
+        // `cidr` column fails unless the block is canonicalised.
+        assert_eq!(mask("10.93.0.1/16").network().to_string(), "10.93.0.0/16");
+        assert_eq!(mask("10.88.0.1/16").network().to_string(), "10.88.0.0/16");
+        // A host mask keeps its address: /32 has no host bits to clear.
+        assert_eq!(mask("10.90.0.2/32").network().to_string(), "10.90.0.2/32");
+        // The degenerate mask must not panic on the shift.
+        assert_eq!(mask("0.0.0.0/0").network().to_string(), "0.0.0.0/0");
+        assert_eq!(mask("::/0").network().to_string(), "::/0");
     }
 
     #[test]

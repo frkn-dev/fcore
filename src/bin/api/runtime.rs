@@ -277,6 +277,19 @@ where
                     service.reap_idle_peers(interval).await;
                 }
             });
+
+            // A node that missed a peer announcement serves a subset of its pool
+            // while its heartbeat stays green, and the client only sees «this
+            // server never connects». The node publishes how many peers it
+            // holds; this task compares that with what the api has live and
+            // re-announces the authoritative set to that node alone.
+            spawn_task("resync_node_peers", {
+                let service = Arc::clone(&self);
+
+                async move {
+                    service.resync_node_peers(120).await;
+                }
+            });
         }
 
         spawn_task("enforce_traffic_limits", {
