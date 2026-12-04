@@ -3855,6 +3855,12 @@ mod mobile_proto_tests {
 pub const MAX_LOAD_NODES: usize = 50;
 /// Rolling window the reported load is averaged over.
 pub const LOAD_WINDOW_MS: i64 = 60_000;
+/// Window in which a peer's byte counter must grow to count as live. Six
+/// pushes of the 30 s metric interval, matching the operator panel's own
+/// `TUNNEL_ACTIVE_WINDOW_MS`.
+pub const LIVE_PEER_WINDOW_MS: i64 = 300_000;
+/// A peer's series counts as live only if it was sampled this recently.
+pub const LIVE_PEER_FRESH_MS: i64 = 180_000;
 
 #[derive(Debug, Deserialize)]
 pub struct GatewayNodesLoadRequest {
@@ -3876,6 +3882,19 @@ pub struct GatewayNodesLoadResponse {
     pub at: String,
     /// node_id -> 0..1. A node without fresh metrics is absent on purpose.
     pub load: BTreeMap<String, f64>,
+    /// key -> live peers of that node. Sparse like `load`: a node that reports
+    /// no per-peer counters is absent, never `0`.
+    ///
+    /// This is what a pool of equal nodes is balanced on. `load` is an absolute
+    /// utilisation and reads near zero on a fleet that is nowhere near its
+    /// limit, so it cannot tell a node carrying 100 live peers from one
+    /// carrying 20. Peers can: the client divides each node by the sum over the
+    /// pool and picks away from the busiest.
+    ///
+    /// Derived from the per-peer traffic counters, not from
+    /// `user.traffic.online`: the peer plane does not publish a handshake gauge,
+    /// so "live" means the peer moved traffic inside [`LIVE_PEER_WINDOW_MS`].
+    pub peers: BTreeMap<String, f64>,
 }
 
 /// Collapses the raw utilizations into the 0..1 score the client multiplies
@@ -4168,12 +4187,26 @@ where
     }
     let median_peers = median(per_node.values().flatten().copied().collect());
 
+    let mut peer_counts: BTreeMap<String, f64> = BTreeMap::new();
     for (key, id, interface, max_bandwidth_bps, peers) in nodes {
         let bandwidth = node_bandwidth_util(&metrics, &id, &interface, max_bandwidth_bps);
         let conns = peers
             .or(median_peers)
             .and_then(|peers| node_conn_util(peers, conn_capacity));
         let cpu = node_cpu_util(&metrics, &id);
+
+        // Reported as-is: the fleet median above is a stand-in for the *score*,
+        // but it must never reach the client as this node's own occupancy —
+        // every node would look equally busy and the pool would never balance.
+        // The handshake gauge when the node has it (legacy connection plane),
+        // otherwise the traffic-derived count from the peer plane.
+        if let Some(live) = metrics
+            .node_tunnels(&id, LIVE_PEER_FRESH_MS, LIVE_PEER_WINDOW_MS)
+            .map(|tunnels| tunnels.active as f64)
+            .or(peers)
+        {
+            peer_counts.insert(key.as_str(), live);
+        }
 
         if let Some(score) = node_load_score(bandwidth, conns, cpu, threshold) {
             load.insert(key.as_str(), (score * 100.0).round() / 100.0);
@@ -4183,6 +4216,7 @@ where
     Ok(warp::reply::json(&GatewayNodesLoadResponse {
         at: chrono::Utc::now().to_rfc3339(),
         load,
+        peers: peer_counts,
     })
     .into_response())
 }
