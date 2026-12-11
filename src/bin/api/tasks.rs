@@ -439,7 +439,13 @@ where
             // A first run on a long-lived deployment has thousands of rows to
             // go: keep pulling full batches instead of one batch per interval.
             loop {
-                match self.sync.db.conn().purge_expired_before(cutoff, per_tick).await {
+                match self
+                    .sync
+                    .db
+                    .conn()
+                    .purge_expired_before(cutoff, per_tick)
+                    .await
+                {
                     Ok(ids) if ids.is_empty() => break,
                     Ok(ids) => {
                         let batch = ids.len();
@@ -626,12 +632,33 @@ where
         };
         let cfg = &self.settings.service.peers;
 
-        let (live, scope_env, on_peer_plane) = {
+        let (live, owned_envs, on_peer_plane) = {
             let mem = self.sync.memory.read().await;
-            let scope_env = mem
-                .subscriptions
-                .find_by_id(&sub_id)
-                .and_then(|sub| sub.scope_env().cloned());
+            let sub = mem.subscriptions.find_by_id(&sub_id);
+            // Envs this subscription serves itself, never granted through
+            // `subscription_access`, so they must not be pruned:
+            //   * its own `scope_env` (self-hosted server / premium slot) and
+            //     the pre-`sf` `personal<uuid>` spelling of it;
+            //   * **the env of its parent** — a reseller's user child has no
+            //     `scope_env` of its own, and its configs live in the owner's
+            //     personal env. Without this the child's whole access was a
+            //     candidate the moment it minted its first peer.
+            let mut owned_envs: Vec<Env> = Vec::new();
+            if let Some(sub) = sub {
+                if let Some(scope) = sub.scope_env() {
+                    owned_envs.push(scope.clone());
+                }
+                owned_envs.push(Env::personal_for(sub.id()));
+                if let Some(parent) = sub.parent_id() {
+                    if let Some(parent) = mem.subscriptions.find_by_id(&parent) {
+                        if let Some(scope) = parent.scope_env() {
+                            owned_envs.push(scope.clone());
+                        }
+                        // Legacy parents carry the ownership in the name only.
+                        owned_envs.push(Env::personal_for(parent.id()));
+                    }
+                }
+            }
             let live: Vec<(uuid::Uuid, C)> = mem
                 .connections
                 .get_by_subscription_id(&sub_id)
@@ -645,7 +672,7 @@ where
             // pruning on a grant alone would take away the only config those
             // payers can load.
             let on_peer_plane = !mem.peers_state.peers.live_of_sub(&sub_id).is_empty();
-            (live, scope_env, on_peer_plane)
+            (live, owned_envs, on_peer_plane)
         };
 
         if live.is_empty() || !on_peer_plane {
@@ -660,7 +687,7 @@ where
         let (candidates, found) = crate::access::connections_to_prune(
             &triples,
             granted,
-            scope_env.as_ref(),
+            &owned_envs,
             on_peer_plane,
             cfg.prune_max_per_tick,
         );
@@ -738,7 +765,9 @@ where
             let mut victims: Vec<(uuid::Uuid, fcore::Env, &'static str)> = Vec::new();
 
             match db.expired_grants(Utc::now()).await {
-                Ok(rows) => victims.extend(rows.into_iter().map(|(sub, env)| (sub, env, "expired"))),
+                Ok(rows) => {
+                    victims.extend(rows.into_iter().map(|(sub, env)| (sub, env, "expired")))
+                }
                 Err(e) => error!("expire_grants: cannot list expired grants: {}", e),
             }
 
@@ -768,10 +797,7 @@ where
                         reason, env, sub_id, peers, conns
                     ),
                     Ok(None) => {}
-                    Err(e) => error!(
-                        "expire_grants: cannot revoke {} of {}: {}",
-                        env, sub_id, e
-                    ),
+                    Err(e) => error!("expire_grants: cannot revoke {} of {}: {}", env, sub_id, e),
                 }
             }
         }
@@ -799,13 +825,7 @@ where
         loop {
             interval.tick().await;
 
-            let pending = match self
-                .sync
-                .db
-                .report()
-                .undelivered_support_messages(20)
-                .await
-            {
+            let pending = match self.sync.db.report().undelivered_support_messages(20).await {
                 Ok(rows) => rows,
                 Err(e) => {
                     tracing::error!("support: cannot list undelivered messages: {e}");
@@ -832,8 +852,8 @@ where
                     msg.support_tag.as_deref().unwrap_or("сообщение")
                 );
 
-                let delivered = crate::alerts::notify(&cfg, &client, &subject, "support", &text)
-                    .await;
+                let delivered =
+                    crate::alerts::notify(&cfg, &client, &subject, "support", &text).await;
 
                 let attempt = msg.attempts + 1;
                 if delivered {
@@ -877,7 +897,13 @@ where
             interval.tick().await;
             debug!("Run reap stale devices task");
 
-            match self.sync.db.peers().reap_stale_devices(days, per_tick).await {
+            match self
+                .sync
+                .db
+                .peers()
+                .reap_stale_devices(days, per_tick)
+                .await
+            {
                 Ok(rows) if rows.is_empty() => {}
                 Ok(rows) => {
                     {
@@ -918,8 +944,7 @@ where
         // follows after a short pause instead of a whole interval — tens of
         // thousands of stale peers must not take a week to drain.
         let per_tick = self.settings.tasks.peer_reap_batch();
-        let backlog_pause =
-            Duration::from_secs(self.settings.tasks.peer_reap_backlog_pause());
+        let backlog_pause = Duration::from_secs(self.settings.tasks.peer_reap_backlog_pause());
 
         let interval = Duration::from_secs(interval_sec.max(60));
 
@@ -1042,10 +1067,7 @@ where
                         );
                     }
                     Ok(false) => debug!("reap_idle_peers: peer {} already revoked", row.peer.id),
-                    Err(e) => error!(
-                        "reap_idle_peers: cannot revoke peer {}: {}",
-                        row.peer.id, e
-                    ),
+                    Err(e) => error!("reap_idle_peers: cannot revoke peer {}: {}", row.peer.id, e),
                 }
             }
 
@@ -1619,7 +1641,13 @@ where
         // node's interfaces until its next heartbeat, and /v1/locations would
         // answer `pools: []` in that window (a card needs the announced
         // interface to be built at all).
-        let live_nodes: std::collections::HashMap<uuid::Uuid, (NodeStatus, std::collections::HashMap<fcore::Tag, fcore::Inbound>)> = {
+        let live_nodes: std::collections::HashMap<
+            uuid::Uuid,
+            (
+                NodeStatus,
+                std::collections::HashMap<fcore::Tag, fcore::Inbound>,
+            ),
+        > = {
             let mem = self.sync.memory.read().await;
             mem.nodes
                 .iter_nodes()
@@ -1914,16 +1942,14 @@ where
                     if !cap.enabled {
                         continue;
                     }
-                    let budget = crate::peers::alloc::allocatable(&mem.peers_state.block_masks(shard));
+                    let budget =
+                        crate::peers::alloc::allocatable(&mem.peers_state.block_masks(shard));
                     if budget == 0 {
                         continue;
                     }
                     let used = mem.peers_state.peers.used_in(shard).len() as u64;
-                    if let Some(crate::alerts::Decision::Fire {
-                        hostname,
-                        env,
-                        ..
-                    }) = engine.observe_shard_fill(&shard.to_string(), cap.title.clone(), used, budget)
+                    if let Some(crate::alerts::Decision::Fire { hostname, env, .. }) = engine
+                        .observe_shard_fill(&shard.to_string(), cap.title.clone(), used, budget)
                     {
                         out.push((hostname, env, used, budget));
                     }
@@ -1942,11 +1968,8 @@ where
                     0,
                     Some(&detail),
                 );
-                let subject = crate::alerts::email_subject_state(
-                    &hostname,
-                    kind.emoji(),
-                    kind.label_ru(),
-                );
+                let subject =
+                    crate::alerts::email_subject_state(&hostname, kind.emoji(), kind.label_ru());
                 let delivered =
                     crate::alerts::notify(&cfg, &client, &subject, &hostname, &text).await;
                 tracing::info!(
@@ -2221,12 +2244,10 @@ where
 
                 // Same day/month split as the connection path, from the
                 // subscription's own monthly anchor.
-                let segments = traffic::segments_between(
-                    created_at,
-                    window.from,
-                    window.to,
-                    |start, end| self.metrics.get_peer_delta_traffic(&peer.id, start, end),
-                );
+                let segments =
+                    traffic::segments_between(created_at, window.from, window.to, |start, end| {
+                        self.metrics.get_peer_delta_traffic(&peer.id, start, end)
+                    });
 
                 if segments.is_empty() {
                     // No traffic since the watermark. Leave the watermark where

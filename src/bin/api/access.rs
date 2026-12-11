@@ -72,11 +72,14 @@ pub struct PruneCandidate {
 /// Live connections that carry no right any more: `(env, proto)` is absent from
 /// the granted map.
 ///
-/// `scope_env` is the subscription's own (self-hosted / personal) env: it is
-/// never granted through `subscription_access`, so pruning it would take a
-/// customer's own server away. `max` caps what is returned; `found` is the real
-/// number of candidates, so the caller can refuse the whole batch when a wrong
-/// grant would delete too much at once.
+/// `owned_envs` are the envs the subscription serves itself: its own
+/// self-hosted / personal env (`scope_env`, the pre-`sf` `personal<uuid>`
+/// derivation) and — for a child of a reseller — the env of its parent, where
+/// its configs actually live. Those are never granted through
+/// `subscription_access`, so pruning them would take a customer's own server
+/// away. `max` caps what is returned; `found` is the real number of candidates,
+/// so the caller can refuse the whole batch when a wrong grant would delete too
+/// much at once.
 ///
 /// `on_peer_plane` is the subscription's proof that its client reads cards: at
 /// least one live peer. A grant alone does not prove it — activations hand
@@ -87,7 +90,7 @@ pub struct PruneCandidate {
 pub fn connections_to_prune(
     live: &[(Uuid, Env, Tag)],
     granted: &HashMap<Env, Vec<Tag>>,
-    scope_env: Option<&Env>,
+    owned_envs: &[Env],
     on_peer_plane: bool,
     max: usize,
 ) -> (Vec<PruneCandidate>, usize) {
@@ -99,13 +102,10 @@ pub fn connections_to_prune(
     let mut found = 0usize;
 
     for (conn, env, proto) in live {
-        if Some(env) == scope_env {
+        if owned_envs.contains(env) {
             continue;
         }
-        if granted
-            .get(env)
-            .is_some_and(|tags| tags.contains(proto))
-        {
+        if granted.get(env).is_some_and(|tags| tags.contains(proto)) {
             continue;
         }
         found += 1;
@@ -217,7 +217,25 @@ mod tests {
         // a migration must not take the customer's server away.
         let own = Env::from_str("custompersonalc6831dad").unwrap();
         let live = vec![(uuid::Uuid::nil(), own.clone(), Tag::Hysteria2)];
-        let (candidates, found) = connections_to_prune(&live, &HashMap::new(), Some(&own), true, 50);
+        let (candidates, found) =
+            connections_to_prune(&live, &HashMap::new(), std::slice::from_ref(&own), true, 50);
+        assert!(candidates.is_empty());
+        assert_eq!(found, 0);
+    }
+
+    /// A reseller's user child has no `scope_env` of its own — its configs live
+    /// in the parent's personal env. That env must be protected too, otherwise
+    /// the child loses its only server the moment it mints its first peer.
+    #[test]
+    fn the_parent_env_of_a_reseller_child_is_never_pruned() {
+        use std::str::FromStr;
+        let parent_env = Env::from_str("custompersonaldbe10c74").unwrap();
+        let live = vec![
+            (uuid::Uuid::nil(), parent_env.clone(), Tag::AmneziaWg),
+            (uuid::Uuid::nil(), parent_env.clone(), Tag::Hysteria2),
+        ];
+        let (candidates, found) =
+            connections_to_prune(&live, &HashMap::new(), &[parent_env], true, 50);
         assert!(candidates.is_empty());
         assert_eq!(found, 0);
     }
@@ -229,7 +247,7 @@ mod tests {
             (uuid::Uuid::nil(), Env::Dev, Tag::Hysteria2),
             (uuid::Uuid::nil(), Env::Ru, Tag::Wireguard),
         ];
-        let (candidates, found) = connections_to_prune(&live, &granted, None, true, 50);
+        let (candidates, found) = connections_to_prune(&live, &granted, &[], true, 50);
         assert_eq!(found, 1);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].env, Env::Ru);
@@ -245,8 +263,11 @@ mod tests {
             (uuid::Uuid::nil(), Env::Dev, Tag::Hysteria2),
             (uuid::Uuid::nil(), Env::Ru, Tag::Wireguard),
         ];
-        let (candidates, found) = connections_to_prune(&live, &HashMap::new(), None, false, 50);
-        assert!(candidates.is_empty(), "nothing may be pruned before a peer exists");
+        let (candidates, found) = connections_to_prune(&live, &HashMap::new(), &[], false, 50);
+        assert!(
+            candidates.is_empty(),
+            "nothing may be pruned before a peer exists"
+        );
         assert_eq!(found, 0);
     }
 
@@ -259,7 +280,7 @@ mod tests {
             (uuid::Uuid::nil(), Env::Dev, Tag::Hysteria2),
             (uuid::Uuid::nil(), Env::Ru, Tag::Wireguard),
         ];
-        let (candidates, found) = connections_to_prune(&live, &granted, None, true, 50);
+        let (candidates, found) = connections_to_prune(&live, &granted, &[], true, 50);
         assert_eq!(found, 1);
         assert_eq!(candidates[0].env, Env::Ru);
     }
@@ -269,7 +290,7 @@ mod tests {
         let live: Vec<(uuid::Uuid, Env, Tag)> = (0..5)
             .map(|_| (uuid::Uuid::nil(), Env::Ru, Tag::Hysteria2))
             .collect();
-        let (candidates, found) = connections_to_prune(&live, &HashMap::new(), None, true, 2);
+        let (candidates, found) = connections_to_prune(&live, &HashMap::new(), &[], true, 2);
         assert_eq!(candidates.len(), 2);
         assert_eq!(found, 5);
     }
