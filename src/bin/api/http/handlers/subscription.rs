@@ -27,8 +27,6 @@ use super::super::super::{
     subscription_audit,
     sync::{tasks::SyncOp, MemSync},
 };
-use crate::peers::Plane;
-use crate::traffic::{self, SubscriptionTraffic, TrafficValue};
 use super::super::{
     param::SubIdQueryParam,
     request::EnvFilter,
@@ -37,6 +35,8 @@ use super::super::{
 use super::connection::{main_feed_connection_visible, pinned_to};
 use super::share::{display_token, grouped_token, is_share_connection};
 use super::{resolve_serving_access, serving_access, ServingAccess};
+use crate::peers::Plane;
+use crate::traffic::{self, SubscriptionTraffic, TrafficValue};
 
 #[derive(Debug, Deserialize)]
 pub struct TrafficHistoryQuery {
@@ -135,6 +135,17 @@ pub(crate) async fn build_subscription_traffic(
             },
         );
     }
+
+    // `add_persisted` accumulates into `total` as well, so right now it holds the
+    // sum of the per-env rows. The headline must be the flat lifetime sum
+    // instead: per-env rows drop env names that fail to parse, and the per-env
+    // read used to skip deleted connections — the two numbers disagreed and the
+    // cabinet's total drifted away from the meter. The live delta below is added
+    // on top of this.
+    result.total = TrafficValue {
+        uplink: total_up.max(0) as u64,
+        downlink: total_down.max(0) as u64,
+    };
 
     // Live delta since the last persistence boundary.
     let watermarks = db.conn().watermarks_for_subscription(sub_id).await?;
@@ -704,10 +715,26 @@ where
                     daily_downlink: env_traffic.daily.downlink as i64,
                     monthly_uplink: env_traffic.monthly.uplink as i64,
                     monthly_downlink: env_traffic.monthly.downlink as i64,
+                    last_active: None,
                 },
             ))
         })
         .collect();
+
+    // Stamp each env's last active bucket. Best-effort: a failed read leaves the
+    // line hidden, it must not take the whole cabinet payload down.
+    match memory.db.traffic().env_last_active(sub_id).await {
+        Ok(last) => {
+            for (env_name, bucket) in last {
+                if let Some(parsed) = traffic::parse_env(&env_name) {
+                    if let Some(info) = env_traffic_map.get_mut(&parsed) {
+                        info.last_active = Some(bucket);
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::warn!("Last-active read failed for sub {}: {}", sub_id, e),
+    }
 
     // Ensure every location from the subscription has an entry even if traffic is zero.
     for loc in &locations {
@@ -721,6 +748,7 @@ where
                 daily_downlink: 0,
                 monthly_uplink: 0,
                 monthly_downlink: 0,
+                last_active: None,
             });
     }
 
@@ -812,10 +840,15 @@ where
     //   * the v2 sweep revoked the grant with reason `quota`.
     // The last two also cover a package whose traffic rows are gone — without
     // them the cabinet would show a fresh balance on a package the user burned.
-    let cut_v1 = match memory.db.conn().deleted_reasons_for_subscription(&sub_id).await {
-        Ok(rows) => rows
-            .iter()
-            .any(|(_, reason)| reason.as_deref() == Some(crate::sync::tasks::DELETE_REASON_TRAFFIC_EXHAUSTED)),
+    let cut_v1 = match memory
+        .db
+        .conn()
+        .deleted_reasons_for_subscription(&sub_id)
+        .await
+    {
+        Ok(rows) => rows.iter().any(|(_, reason)| {
+            reason.as_deref() == Some(crate::sync::tasks::DELETE_REASON_TRAFFIC_EXHAUSTED)
+        }),
         Err(e) => {
             tracing::warn!("Deletion reasons read failed for sub {}: {}", sub_id, e);
             false

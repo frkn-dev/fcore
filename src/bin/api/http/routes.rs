@@ -159,9 +159,7 @@ where
         let peers_per_subscription = peers_cfg.max_per_subscription as u64;
         let peers_devices_per_subscription = peers_cfg.max_devices_per_subscription as u64;
         let peers_auto_prefix = peers_cfg.auto_subnet_prefix as u64;
-        let peers_auto_pool: Option<fcore::IpAddrMask> = match peers_cfg
-            .auto_subnet_pool
-            .as_deref()
+        let peers_auto_pool: Option<fcore::IpAddrMask> = match peers_cfg.auto_subnet_pool.as_deref()
         {
             Some(raw) => match raw.parse::<fcore::IpAddrMask>() {
                 Ok(pool) => Some(pool),
@@ -191,13 +189,7 @@ where
                  sync: MemSync<N, C, S>,
                  auto_pool: Option<fcore::IpAddrMask>,
                  auto_prefix: u64| async move {
-                    mint_install_token_handler(
-                        req,
-                        sync,
-                        auto_pool,
-                        auto_prefix as u8,
-                    )
-                    .await
+                    mint_install_token_handler(req, sync, auto_pool, auto_prefix as u8).await
                 },
             );
 
@@ -217,13 +209,7 @@ where
                  sync: MemSync<N, C, S>,
                  auto_pool: Option<fcore::IpAddrMask>,
                  auto_prefix: u64| async move {
-                    inspect_install_token_handler(
-                        token,
-                        sync,
-                        auto_pool,
-                        auto_prefix as u8,
-                    )
-                    .await
+                    inspect_install_token_handler(token, sync, auto_pool, auto_prefix as u8).await
                 },
             );
 
@@ -487,6 +473,15 @@ where
             .and(warp::header::optional::<String>("authorization"))
             .and(with_metrics(self.metrics.clone()))
             .and_then(admin_api_nodes_handler);
+
+        let admin_api_probe_targets_route = warp::get()
+            .and(warp::path!("admin" / "api" / "probe-targets"))
+            .and(warp::path::end())
+            .and(with_sync(self.sync.clone()))
+            .and(with_param_bool(admin_enabled))
+            .and(with_param_string(admin_token.clone()))
+            .and(warp::header::optional::<String>("authorization"))
+            .and_then(admin_api_probe_targets_handler);
 
         let admin_api_subscriptions_route = warp::get()
             .and(warp::path!("admin" / "api" / "subscriptions"))
@@ -759,6 +754,7 @@ where
             .or(admin_api_state_route)
             .or(admin_premium_inventory_route)
             .or(admin_api_nodes_route)
+            .or(admin_api_probe_targets_route)
             .or(admin_api_node_metrics_route)
             .or(admin_api_subscriptions_route)
             .or(admin_api_subscriptions_count_route)
@@ -1092,6 +1088,19 @@ where
             }))
             .and_then(mgmt_share_sub_mint_handler);
 
+        // Whole-subscription share (kind = 'all'): the recipient imports
+        // every env the owner can serve. Limits (days/gb/devices) ride on
+        // the token row and are enforced by the share tick.
+        let post_share_all_mgmt_route = warp::post()
+            .and(warp::path("share"))
+            .and(warp::path("all"))
+            .and(warp::path::end())
+            .and(mgmt_auth.clone())
+            .and(warp::body::json::<MgmtShareAllRequest>())
+            .and(with_sync(self.sync.clone()))
+            .and(with_param_string(api_base.clone()))
+            .and_then(mgmt_share_all_mint_handler);
+
         let post_share_revoke_mgmt_route = warp::post()
             .and(warp::path("share"))
             .and(warp::path("revoke"))
@@ -1167,8 +1176,9 @@ where
                         Some(list) => {
                             let matched = origin.as_deref().is_some_and(|o| {
                                 let o = o.trim_end_matches('/');
-                                list.iter()
-                                    .any(|allowed| allowed.trim_end_matches('/').eq_ignore_ascii_case(o))
+                                list.iter().any(|allowed| {
+                                    allowed.trim_end_matches('/').eq_ignore_ascii_case(o)
+                                })
                             });
                             if matched {
                                 ActivationFlow::Peers
@@ -1606,7 +1616,9 @@ where
             .and(warp::path("support"))
             .and(warp::path("messages"))
             .and(warp::path::end())
-            .and(warp::query::<crate::http::handlers::report::SupportMessagesQuery>())
+            .and(warp::query::<
+                crate::http::handlers::report::SupportMessagesQuery,
+            >())
             .and(with_sync(self.sync.clone()))
             .and(with_param_bool(admin_enabled))
             .and(with_param_string(admin_token.clone()))
@@ -2092,9 +2104,7 @@ where
             .and(warp::path!("v1" / "peers" / "list"))
             .and(warp::path::end())
             .and(with_param_bool(peers_enabled))
-            .and(crypto::with_agw_decryption::<peers_handlers::PeerListRequest>(
-                agw_key.clone(),
-            ))
+            .and(crypto::with_agw_decryption::<peers_handlers::PeerListRequest>(agw_key.clone()))
             .and(with_sync(self.sync.clone()))
             .and(with_param_u64(peers_remember_days))
             .and_then(
@@ -2220,9 +2230,9 @@ where
             .and(warp::path!("v1" / "locations"))
             .and(warp::path::end())
             .and(with_param_bool(peers_enabled))
-            .and(crypto::with_agw_decryption::<peers_handlers::LocationsRequest>(
-                agw_key.clone(),
-            ))
+            .and(crypto::with_agw_decryption::<
+                peers_handlers::LocationsRequest,
+            >(agw_key.clone()))
             .and(with_sync(self.sync.clone()))
             .and_then(
                 |enabled: bool,
@@ -2492,6 +2502,7 @@ where
             .or(get_awg_connections_info_route)
             .or(get_a_connection_route)
             // Share (mgmt)
+            .or(post_share_all_mgmt_route)
             .or(post_share_sub_mgmt_route)
             .or(post_share_mgmt_route)
             .or(post_share_revoke_mgmt_route)

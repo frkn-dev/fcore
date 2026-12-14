@@ -95,10 +95,7 @@ pub struct PgContext {
 }
 
 impl PgContext {
-    pub async fn init(
-        config: &PostgresConfig,
-        spreading: crate::peers::Spreading,
-    ) -> Result<Self> {
+    pub async fn init(config: &PostgresConfig, spreading: crate::peers::Spreading) -> Result<Self> {
         let manager = PgClientManager::new(config.clone()).await?;
 
         Ok(Self {

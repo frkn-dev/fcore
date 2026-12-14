@@ -143,10 +143,13 @@ impl PgTraffic {
                     COALESCE(SUM(uplink)::BIGINT, 0) AS uplink,
                     COALESCE(SUM(downlink)::BIGINT, 0) AS downlink
                 FROM (
+                    -- Deleted connections are included on purpose: the bytes were
+                    -- really burned. Filtering them out made the per-env totals
+                    -- fall whenever a device was removed, so the cabinet's number
+                    -- drifted downwards while the traffic kept flowing.
                     SELECT env, uplink_bytes AS uplink, downlink_bytes AS downlink
                     FROM connection_traffic
                     WHERE subscription_id = $1 AND period = 'day'
-                      AND connection_id IN (SELECT id FROM connections WHERE NOT is_deleted)
                     UNION ALL
                     SELECT env, uplink_bytes, downlink_bytes
                     FROM peer_traffic
@@ -162,6 +165,43 @@ impl PgTraffic {
         Ok(rows
             .into_iter()
             .map(|r| (r.get("env"), r.get("uplink"), r.get("downlink")))
+            .collect())
+    }
+
+    /// Last moment each env actually carried traffic. The cabinet prints it next
+    /// to the per-env number so a frozen shard is told apart from a quiet one:
+    /// `57 GB` with "last active 22 Nov" is a very different story from `57 GB`
+    /// that keeps growing.
+    pub async fn env_last_active(
+        &self,
+        subscription_id: uuid::Uuid,
+    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT env, MAX(bucket) AS last_bucket
+                FROM (
+                    SELECT env, bucket FROM connection_traffic
+                    WHERE subscription_id = $1 AND period = 'day'
+                      AND (downlink_bytes > 0 OR uplink_bytes > 0)
+                    UNION ALL
+                    SELECT env, bucket FROM peer_traffic
+                    WHERE subscription_id = $1 AND period = 'day'
+                      AND (downlink_bytes > 0 OR uplink_bytes > 0)
+                ) both_planes
+                GROUP BY env
+                "#,
+                &[&subscription_id],
+            )
+            .await
+            .map_err(Error::Database)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("env"), r.get("last_bucket")))
             .collect())
     }
 

@@ -56,7 +56,8 @@ where
                 settings.service.peers.balancing,
                 settings.service.peers.soft_pct,
             ),
-        ).await?;
+        )
+        .await?;
 
         // The IAP binding table is created lazily at startup when Apple IAP is configured.
         if settings.service.apple.is_some() {

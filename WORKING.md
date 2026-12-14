@@ -17,12 +17,39 @@
 Имя агента: `<модель> · <короткий смысл задачи>`, например `deepseek-v4.1 · plan-field`.
 Время — МСК, формат `ДД.ММ ЧЧ:ММ`.
 
-**Прод сейчас:** api **0.7.72** (бинарь 30.11 01:55, sha `25951725cd3128b4`, бэкап `/root/frkn-prod-backups/20261130-015527-api-0.7.71`).
-**Версия в `Cargo.toml` дерева:** 0.7.73 — поднята под следующую сборку, ещё не выкачена.
+**Прод сейчас:** api **0.7.81** (выкачен 04.12 21:14, sha `11de46205bf0452b6e73a8e5d98bc680d1bcefbd7bbba2fa400255793796137d`, бэкап `/opt/api/api.bak-0.7.80-20261204-211440`).
+**Версия в `Cargo.toml` дерева:** 0.7.81 — совпадает с продом.
 
 ---
 
 ## Активные
+
+### deepseek-v4.1 · трафик-стата в ЛК (api-часть) — ЭКСКЛЮЗИВ, выкачено 06.12 04:05
+- файлы: `src/bin/api/postgres/traffic.rs` (фикс `env_totals_for_subscription` + новый `env_last_active`),
+  `src/http/response.rs` (`EnvTrafficInfo.last_active`), `src/bin/api/http/handlers/subscription.rs`
+  (headline `total` перезаписывается плоской суммой; `last_active` в `env_traffic`)
+- собрано `cargo zigbuild --release --target x86_64-unknown-linux-gnu --bin api`, sha
+  `fe12ede3a627fc6991b968220c767dfa1fb07f547bd0e17325faf0cd2adbc490` (21 776 672 Б), версия 0.7.84
+- бэкапы: `/opt/api/api.bak-0.7.84-20261206-0349` (до правки), `/opt/api/api.bak-0.7.84-pre-total-*`
+- **грабли:** первый выкат задвоил счётчик (1967 GB при 984 в базе) — `add_persisted` прибавляет per-env
+  totals в `result.total`, а он уже был заполнен `total_for_subscription`. Откатился на бэкап через 2
+  минуты, поправил, выкатил заново. Проверка: `total == сумма env == сумма day-строк в БД` (984.0).
+- в общем дереве 14 чужих изменённых файлов — бинарь собран из дерева (в них 0.7.84 = то, что на проде),
+  чистая сборка из HEAD 0.7.79 не годилась.
+
+*(пусто — задач в работе нет)*
+
+### deepseek-v4.1-flash · AWG DNS-дефолт + внятные 409 в клиенте
+- время: 04.12 20:40 МСК
+- ветка: `feature/peers` (общее дерево, ffcore) + `dev` (dopamine)
+- файлы: `ffcore/src/config/inbound.rs`, `ffcore/src/bin/api/peers/mod.rs`, `ffcore/src/bin/api/http/handlers/peers.rs`, `ffcore/Cargo.toml` (0.7.80); `dopamine/client/core/{defs.h,errorstrings.h,errorstrings.cpp}`, `dopamine/client/ui/controllers/connectionController.cpp`, `dopamine/client/translations/dopamine_{en_US,ru_RU,uk_UA}.ts`
+- что: (1) AWG/WG-конфиг больше не отдаётся без `DNS =` — при пустом списке резолверов пишется `1.1.1.1,1.0.0.1` (роутеры подключались, пинг по IP шёл, резолв падал); (2) `peers`-хендлеры отвечают `subscription_blocked` (409) на заблокированную подписку вместо `no_subscription` (404); (3) клиент разбирает `response.error` у 409 и показывает `peers_limit` / `devices_limit` / `subscription_blocked` / `no_subscription` по-разному, а не всегда «maximum number of tunnels»
+- тесты: `cargo test --bin api` на build01 + `cargo build --release`; клиент — компиляция `errorstrings.cpp.o` и `connectionController.cpp.o` в `deploy/build`
+- **выкачено 04.12:** 0.7.80 (DNS-дефолт) 20:20 МСК, бэкап `/opt/api/api.bak-0.7.79-20261204-201...`; 0.7.81
+  (`SubscriptionBlocked` + `exists_any`, 409 вместо 404) 21:14 МСК, бэкап `/opt/api/api.bak-0.7.80-20261204-211440`,
+  sha `11de46205bf0452b6e73a8e5d98bc680d1bcefbd7bbba2fa400255793796137d`
+- **грабли:** первая версия правки была мёртвой — память api грузит подписки `WHERE NOT is_deleted`, так что
+  `find_by_id` на заблокированной подписке даёт `None`; отличить «нет вовсе» от «заблокирована» можно только запросом в БД
 
 ### deepseek-v4.1-flash · стандарт-грант vs лимит трафика + selfhosted scope
 - время: 03.12 22:45 МСК
@@ -48,6 +75,14 @@
 ---
 
 ## История
+
+- **deepseek-v4.1-flash · BelySlon в шард `bs0001`** — 04.12 19:42 → 05.12 09:05 МСК, ветка
+  `feature/peers` (общее дерево, ffcore) + `env`. Файлы: `src/bin/api/{config.rs,entitlements.rs,
+  http/handlers/key.rs,api-example.toml}`, `docs/API.md`, `HUMANS.md`; `env/dev/docs/slony-node.md`,
+  `env/dev/sql/bs-shard-move.sql`. Готово, **выкачено**: api 0.7.82 (`e26fce60…`), node 0.7.79
+  (`50b94cd3…`) на ноде, бэкапы `/root/frkn-prod-backups/20261204-1942-bs-shard/`. Не закоммичено.
+  Важно: 0.7.82 собрана из рабочего дерева (правки соседа + мои) — их 0.7.81 была случайно
+  перезаписана первой выкаткой и восстановлена.
 
 ### deepseek-v4.1-flash · nodes/load: `peers` per endpoint — готово 04.12 08:15
 - файлы: `src/bin/api/http/handlers/amnezia.rs`, `src/metrics/storage.rs` (без изменений — взят существующий `node_tunnels`), `docs/nodes-load.md`

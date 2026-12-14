@@ -706,7 +706,10 @@ mod tests {
         // The node view carries the ONE endpoint shape too: here it is derived
         // from `address` because the node declares no list.
         assert_eq!(response.endpoints.len(), 1);
-        assert_eq!(response.endpoints[0].ip, "192.168.1.100".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(
+            response.endpoints[0].ip,
+            "192.168.1.100".parse::<Ipv4Addr>().unwrap()
+        );
         assert!(!response.endpoints_legacy);
         assert_eq!(response.inbounds[0].tag, Tag::VlessTcpReality);
         assert_eq!(response.inbounds[0].port, 443);

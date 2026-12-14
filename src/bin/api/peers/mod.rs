@@ -385,6 +385,9 @@ pub enum Refusal {
     BadPublicKey,
     BadLabel,
     NoSubscription,
+    /// The subscription exists but support blocked it: the client must say so
+    /// instead of "not found", or the customer re-adds a closed account.
+    SubscriptionBlocked,
     /// No `subscription_access` row for this env.
     NoGrant,
     /// The grant exists but does not allow this protocol.
@@ -420,6 +423,7 @@ impl Refusal {
             Refusal::PeersLimit(_)
             | Refusal::SubscriptionLimit(_)
             | Refusal::DevicesLimit(_)
+            | Refusal::SubscriptionBlocked
             | Refusal::AddressTaken
             | Refusal::KeyTaken
             | Refusal::LabelTaken => 409,
@@ -432,6 +436,7 @@ impl Refusal {
             Refusal::BadPublicKey => "bad_public_key",
             Refusal::BadLabel => "bad_label",
             Refusal::NoSubscription => "no_subscription",
+            Refusal::SubscriptionBlocked => "subscription_blocked",
             Refusal::NoGrant => "no_grant",
             Refusal::ProtoNotGranted => "proto_not_granted",
             Refusal::GrantExpired => "grant_expired",
@@ -603,9 +608,7 @@ impl GrantState {
     pub fn revoked(grant: Grant, reason: Option<&str>) -> Self {
         Self {
             grant,
-            revocation: Some(
-                Revocation::from_reason(reason).unwrap_or(Revocation::Legacy),
-            ),
+            revocation: Some(Revocation::from_reason(reason).unwrap_or(Revocation::Legacy)),
         }
     }
 
@@ -615,11 +618,7 @@ impl GrantState {
     /// term and the new one, `NULL` stays forever). A revoked row comes back
     /// only when the clock or the meter killed it, and a spent quota has to
     /// have room again — reviving it would just flare on the next expiry tick.
-    pub fn renewed(
-        &self,
-        expires_at: DateTime<Utc>,
-        used_bytes: i64,
-    ) -> Option<Grant> {
+    pub fn renewed(&self, expires_at: DateTime<Utc>, used_bytes: i64) -> Option<Grant> {
         let mut renewed = self.grant.clone();
         match &self.revocation {
             None => {
@@ -743,9 +742,7 @@ pub fn reap_reason(
     // must not race it. What is left here is the peer nobody else owns — an
     // env without a grant (own node, selfhosted user) behind a subscription
     // that is deleted or expired with no balance to live on.
-    if owner.deleted
-        || (owner.expired && !owner.grant_live && !owner.kept_by_traffic)
-    {
+    if owner.deleted || (owner.expired && !owner.grant_live && !owner.kept_by_traffic) {
         return Some(PeerReap::SubscriptionEnded);
     }
     if owner.grant_seen && !owner.grant_live && !owner.env_owned {
@@ -774,10 +771,7 @@ mod tests {
         assert_eq!(ShardKind::parse(" CORE "), Some(ShardKind::Core));
         assert_eq!(ShardKind::parse("other"), None);
         // The pre-0031 spelling is the same shard.
-        assert_eq!(
-            ShardKind::parse("personal"),
-            Some(ShardKind::Selfhosted)
-        );
+        assert_eq!(ShardKind::parse("personal"), Some(ShardKind::Selfhosted));
         // A shard without a declared kind is a region we operate.
         assert_eq!(ShardKind::default(), ShardKind::Core);
         // Account-owned shards: one own-node account, one reseller.
@@ -785,7 +779,10 @@ mod tests {
         assert!(ShardKind::Personal.is_private());
         assert!(!ShardKind::Resell.is_private());
         assert!(!ShardKind::Core.is_private());
-        assert_eq!(ShardKind::for_plan("selfhosted"), Some(ShardKind::Selfhosted));
+        assert_eq!(
+            ShardKind::for_plan("selfhosted"),
+            Some(ShardKind::Selfhosted)
+        );
         assert_eq!(ShardKind::for_plan("resell"), Some(ShardKind::Resell));
     }
     use chrono::TimeZone;
@@ -1079,7 +1076,10 @@ mod tests {
             .expect("expired → live");
         // Same env and protos as before the revocation: the client lands on
         // the same shard, which is the whole point of reviving the row.
-        assert_eq!(check_grant(Some(&revived), PeerProto::Amnezia, now()), Ok(()));
+        assert_eq!(
+            check_grant(Some(&revived), PeerProto::Amnezia, now()),
+            Ok(())
+        );
         assert_eq!(
             check_grant(Some(&revived), PeerProto::Wireguard, now()),
             Err(Refusal::ProtoNotGranted)
@@ -1103,7 +1103,10 @@ mod tests {
         // A quota grant has no term: a renewal must not invent one.
         assert_eq!(revived.expires_at, None);
         assert_eq!(revived.traffic_limit, Some(1000));
-        assert_eq!(check_grant(Some(&revived), PeerProto::Amnezia, now()), Ok(()));
+        assert_eq!(
+            check_grant(Some(&revived), PeerProto::Amnezia, now()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1111,9 +1114,7 @@ mod tests {
         let term = now() + chrono::Duration::days(10);
         let live = GrantState::live(grant(vec![Tag::AmneziaPeer], Some(term), None));
         assert!(live.renewed(term, 0).is_none(), "same term: nothing to do");
-        assert!(live
-            .renewed(term - chrono::Duration::days(5), 0)
-            .is_none());
+        assert!(live.renewed(term - chrono::Duration::days(5), 0).is_none());
         let later = now() + chrono::Duration::days(40);
         assert_eq!(live.renewed(later, 0).unwrap().expires_at, Some(later));
 
@@ -1310,7 +1311,10 @@ mod plane_tests {
     #[test]
     fn the_first_peer_moves_a_subscription_to_v2() {
         assert_eq!(Plane::V1.after_peer(false), Some(Plane::V2));
-        assert_eq!(Plane::from_db(Some("v1")).after_peer(false), Some(Plane::V2));
+        assert_eq!(
+            Plane::from_db(Some("v1")).after_peer(false),
+            Some(Plane::V2)
+        );
     }
 
     /// (c) A subscription that also still has a live v1 connection is dual:

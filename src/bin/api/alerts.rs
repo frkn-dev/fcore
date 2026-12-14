@@ -1264,16 +1264,14 @@ pub fn format_exit_message(
     detail: Option<&str>,
     active_iface: Option<&str>,
 ) -> String {
-    let table = table
-        .map(|t| format!(", таблица {t}"))
-        .unwrap_or_default();
+    let table = table.map(|t| format!(", таблица {t}")).unwrap_or_default();
     let head = match event {
         ExitEvent::Dead => format!(
             "⛔ Группа {group}: все выходы мертвы — трафик группы заблокирован\nнода: {node}{table}"
         ),
-        ExitEvent::Degraded => format!(
-            "🟡 Группа {group}: primary мёртв, трафик несёт secondary\nнода: {node}{table}"
-        ),
+        ExitEvent::Degraded => {
+            format!("🟡 Группа {group}: primary мёртв, трафик несёт secondary\nнода: {node}{table}")
+        }
         ExitEvent::Recovered => format!(
             "🟢 Группа {group}: выход вернулся{}\nнода: {node}{table}",
             active_iface
@@ -1568,7 +1566,9 @@ mod tests {
         let title = Some("Standard NL".to_string());
 
         // below the threshold (85%) — silence
-        assert!(engine.observe_shard_fill("0001", title.clone(), 180, 227).is_none());
+        assert!(engine
+            .observe_shard_fill("0001", title.clone(), 180, 227)
+            .is_none());
 
         // above — fires once, with the human name and the numbers
         match engine.observe_shard_fill("0001", title.clone(), 195, 227) {
@@ -1587,7 +1587,9 @@ mod tests {
             other => panic!("expected a fire, got {other:?}"),
         }
         // same episode — no repeat
-        assert!(engine.observe_shard_fill("0001", title.clone(), 200, 227).is_none());
+        assert!(engine
+            .observe_shard_fill("0001", title.clone(), 200, 227)
+            .is_none());
         // dropped below the reset threshold — the episode is over
         assert!(engine.observe_shard_fill("0001", title, 100, 227).is_none());
         // and it can fire again
@@ -2335,10 +2337,19 @@ mod tests {
             Some("both exits dead"),
             None,
         );
-        assert!(text.starts_with("⛔ Группа ru: все выходы мертвы"), "{text}");
+        assert!(
+            text.starts_with("⛔ Группа ru: все выходы мертвы"),
+            "{text}"
+        );
         assert!(text.contains("нода: sh-0001-nl02, таблица 200"), "{text}");
-        assert!(text.contains("wg-ru-ufo primary — ожидали 171.22.134.156, получили нет ответа — DEAD"), "{text}");
-        assert!(text.contains("wg-ru-aeza secondary — ожидали 171.22.130.17"), "{text}");
+        assert!(
+            text.contains("wg-ru-ufo primary — ожидали 171.22.134.156, получили нет ответа — DEAD"),
+            "{text}"
+        );
+        assert!(
+            text.contains("wg-ru-aeza secondary — ожидали 171.22.130.17"),
+            "{text}"
+        );
         assert!(text.contains("длится: 42 с"), "{text}");
         assert!(text.contains("both exits dead"), "{text}");
 
@@ -2347,7 +2358,13 @@ mod tests {
             "ru",
             "sh-0001-nl02",
             Some(200),
-            &[probe("wg-ru-ufo", "primary", "171.22.134.156", Some("171.22.134.156"), true)],
+            &[probe(
+                "wg-ru-ufo",
+                "primary",
+                "171.22.134.156",
+                Some("171.22.134.156"),
+                true,
+            )],
             3720,
             None,
             Some("wg-ru-ufo"),

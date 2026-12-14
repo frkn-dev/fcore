@@ -573,7 +573,12 @@ where
         if let Err(e) = memory
             .db
             .sub()
-            .set_premium_fields(&subscription_id, Some(&legacy), existing_token.as_deref(), None)
+            .set_premium_fields(
+                &subscription_id,
+                Some(&legacy),
+                existing_token.as_deref(),
+                None,
+            )
             .await
         {
             tracing::error!("private: cannot record legacy scope {}: {}", legacy, e);
@@ -736,7 +741,11 @@ where
         .await
     {
         Ok(Some(block)) => {
-            tracing::info!("install-token: shard {} got {} from the auto pool", env, block);
+            tracing::info!(
+                "install-token: shard {} got {} from the auto pool",
+                env,
+                block
+            );
             memory
                 .memory
                 .write()
@@ -749,7 +758,10 @@ where
             Some(block.to_string())
         }
         Ok(None) => {
-            tracing::error!("install-token: the auto pool is exhausted, {} got no block", env);
+            tracing::error!(
+                "install-token: the auto pool is exhausted, {} got no block",
+                env
+            );
             None
         }
         Err(e) => {
@@ -965,10 +977,10 @@ where
         match mem.subscriptions.find_by_id(&req.subscription_id) {
             Some(sub) => {
                 if sub.parent_id().is_some() {
-                    return Ok(forbidden(
-                        "a user of a selfhosted account cannot host nodes",
-                    )
-                    .into_response());
+                    return Ok(
+                        forbidden("a user of a selfhosted account cannot host nodes")
+                            .into_response(),
+                    );
                 }
                 sub.parent_id()
             }
@@ -1010,7 +1022,9 @@ where
     match install_token_denial(parent_id, limit, used, active) {
         None => {}
         Some(InstallTokenDenial::ChildAccount) => {
-            return Ok(forbidden("a user of a selfhosted account cannot host nodes").into_response())
+            return Ok(
+                forbidden("a user of a selfhosted account cannot host nodes").into_response(),
+            )
         }
         Some(InstallTokenDenial::NotEnabled) => {
             return Ok(super::share::forbidden(
@@ -1033,9 +1047,12 @@ where
 
     // The block is part of the token, not a script constant: the installer
     // writes `<block>.1/16` on the peer interface and NATs exactly that range.
-    let Some(env_block) = ensure_env_block(&memory, &scope_env, auto_pool.as_ref(), auto_prefix).await
+    let Some(env_block) =
+        ensure_env_block(&memory, &scope_env, auto_pool.as_ref(), auto_prefix).await
     else {
-        return Ok(http::internal_error("install token: no address block for the shard").into_response());
+        return Ok(
+            http::internal_error("install token: no address block for the shard").into_response(),
+        );
     };
 
     let row = match memory
@@ -1101,9 +1118,12 @@ where
         Err(_) => return Ok(http::internal_error("db error").into_response()),
     };
 
-    let Some(env_block) = ensure_env_block(&memory, &row.scope_env, auto_pool.as_ref(), auto_prefix).await
+    let Some(env_block) =
+        ensure_env_block(&memory, &row.scope_env, auto_pool.as_ref(), auto_prefix).await
     else {
-        return Ok(http::internal_error("install token: no address block for the shard").into_response());
+        return Ok(
+            http::internal_error("install token: no address block for the shard").into_response(),
+        );
     };
 
     Ok(warp::reply::with_status(
@@ -1349,12 +1369,7 @@ where
             if let Err(e) = memory
                 .db
                 .sub()
-                .set_premium_fields(
-                    &row.subscription_id,
-                    Some(&row.scope_env),
-                    None,
-                    None,
-                )
+                .set_premium_fields(&row.subscription_id, Some(&row.scope_env), None, None)
                 .await
             {
                 tracing::error!(

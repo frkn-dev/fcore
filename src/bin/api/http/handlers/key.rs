@@ -570,6 +570,54 @@ where
                         limit
                     );
                     granted = Some((row.env.to_string(), used, limit, overflow));
+
+                    // The classic offer also carries its included shards
+                    // (`service.included_envs`, bs0001 today): the buyer pays
+                    // for one subscription, and a second grant on the same
+                    // term is what makes the extra card show up without a
+                    // separate product. Nothing is granted for a shard whose
+                    // nodes announce nothing — `included_grants` filters by
+                    // the live announce set.
+                    if let Some(term) = expires_at {
+                        for (env, included) in
+                            resolver.included_grants(key_plan_kind, key.product, &announced)
+                        {
+                            match memory
+                                .db
+                                .peers()
+                                .upsert_grant(
+                                    sub_id,
+                                    &env,
+                                    &included,
+                                    "included",
+                                    Some(term),
+                                    traffic_limit,
+                                )
+                                .await
+                            {
+                                Ok(extra) => {
+                                    memory
+                                        .memory
+                                        .write()
+                                        .await
+                                        .peers_state
+                                        .access
+                                        .insert(sub_id, extra);
+                                    tracing::info!(
+                                        "activation: subscription {} also granted {} ({:?}) until {}",
+                                        sub_id,
+                                        env,
+                                        included,
+                                        term
+                                    );
+                                }
+                                Err(e) => error!(
+                                    "activation: cannot grant included env {} to {}: {}",
+                                    env, sub_id, e
+                                ),
+                            }
+                        }
+                    }
                 }
                 Ok(None) => {
                     let _ = memory
@@ -600,7 +648,9 @@ where
                 Err(e) => {
                     error!("activation: cannot assign shard for {}: {}", sub_id, e);
                     return Ok(warp::reply::with_status(
-                        warp::reply::json(&fcore::http::ResponseMessage::<Option<serde_json::Value>> {
+                        warp::reply::json(&fcore::http::ResponseMessage::<
+                            Option<serde_json::Value>,
+                        > {
                             status: 503,
                             message:
                                 "Не удалось выдать доступ. Напишите в поддержку — ключ не потрачен."

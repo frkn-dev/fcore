@@ -45,9 +45,7 @@ pub struct NodeRequest {
     /// Extra entry IPs (node_ips[0] == address); None = single-address
     /// node. Old api binaries ignore the unknown field.
     #[serde(default)]
-    #[deprecated(
-        note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy"
-    )]
+    #[deprecated(note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy")]
     pub node_ips: Option<Vec<Ipv4Addr>>,
     /// Optional pool/group name (config.toml `[node] pool`). Old api
     /// binaries ignore the unknown field.
@@ -69,9 +67,7 @@ pub struct NodeRequest {
     /// DEPRECATED — use `[[node.endpoints]]`.
     /// TODO(remove-legacy-endpoints): delete once every node config is migrated.
     #[serde(default)]
-    #[deprecated(
-        note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy"
-    )]
+    #[deprecated(note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy")]
     pub node_weights: BTreeMap<String, i32>,
     /// Base URL this node serves its speed-test files from (config.toml
     /// `[node] bench_url`). Omitted when the node has no bench, so a

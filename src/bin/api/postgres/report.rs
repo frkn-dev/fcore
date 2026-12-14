@@ -169,6 +169,9 @@ pub struct SupportMessage {
     pub subscription_id: Option<uuid::Uuid>,
     pub support_tag: Option<String>,
     pub message: String,
+    /// Обратный контакт пользователя (email или @telegram). Может быть пустым
+    /// у сообщений старых сборок.
+    pub contact: Option<String>,
     pub lang: Option<String>,
     pub attach_report: bool,
     pub app_version: Option<String>,
@@ -185,6 +188,7 @@ pub struct UndeliveredSupportMessage {
     pub subscription_id: Option<uuid::Uuid>,
     pub support_tag: Option<String>,
     pub message: String,
+    pub contact: Option<String>,
     pub lang: Option<String>,
     pub attach_report: bool,
     pub app_version: Option<String>,
@@ -341,6 +345,7 @@ impl PgReport {
                     subscription_id  uuid,
                     support_tag      text,
                     message          text NOT NULL,
+                    contact          text,
                     lang             text,
                     attach_report    boolean NOT NULL DEFAULT false,
                     app_version      text,
@@ -352,6 +357,10 @@ impl PgReport {
                     delivery_error   text,
                     created_at       timestamptz NOT NULL DEFAULT now()
                 );
+
+                -- Обратный контакт добавился позже: у существующих строк его нет,
+                -- таблица уже могла быть создана до этого.
+                ALTER TABLE support_messages ADD COLUMN IF NOT EXISTS contact text;
 
                 CREATE INDEX IF NOT EXISTS support_messages_time
                     ON support_messages (created_at DESC);
@@ -921,6 +930,15 @@ impl PgReport {
                    )::BIGINT AS inconclusive_count,
                    count(*) FILTER (WHERE state = 'skipped')::BIGINT AS skipped_count,
                    count(*) FILTER (WHERE icmp_ok IS FALSE)::BIGINT AS icmp_fail,
+                   count(*) FILTER (WHERE lower(coalesce(transport, 'tcp')) = 'tcp'
+                                      AND state = ANY($6))::BIGINT AS tcp_ok_count,
+                   count(*) FILTER (WHERE lower(coalesce(transport, 'tcp')) = 'tcp'
+                                      AND state = 'refused')::BIGINT AS tcp_refused_count,
+                   count(*) FILTER (WHERE lower(coalesce(transport, 'tcp')) = 'tcp'
+                                      AND state = 'timeout')::BIGINT AS tcp_timeout_count,
+                   count(*) FILTER (WHERE lower(coalesce(transport, 'udp')) = 'udp')::BIGINT AS udp_total,
+                   count(*) FILTER (WHERE lower(coalesce(transport, 'udp')) = 'udp'
+                                      AND state = ANY($7))::BIGINT AS udp_noanswer_count,
                    min(created_at) AS first_at,
                    max(created_at) AS last_at
             FROM base
@@ -966,10 +984,31 @@ impl PgReport {
                     0.0
                 };
                 // Вердикт считается здесь, а не в часовом роллапе: окно скользящее.
+                // Консенсус по ASN/клиентам нужен для юзер-репортов; наш RF-пробер
+                // один вантаж, для него достаточно стабильного fail-соотношения.
+                let tcp_ok: i64 = r.get("tcp_ok_count");
+                let tcp_refused: i64 = r.get("tcp_refused_count");
+                let udp_total: i64 = r.get("udp_total");
+                let udp_noanswer: i64 = r.get("udp_noanswer_count");
+                let tcp_total = fail_count + tcp_ok - udp_noanswer.min(fail_count);
+                // AWG-цель (udp_total>0): сам протокол молчит на мусор, поэтому
+                // udp no-answer при живом хосте — норма (TCP-проба получает RST,
+                // что значит «путь до хоста жив»). Блок из РФ глушит путь
+                // целиком: tcp-проба к тому же порту уходит в timeout.
+                let awg = udp_total > 0;
+                let tcp_alive = tcp_ok + tcp_refused;
+                let tcp_timeouts: i64 = r.get("tcp_timeout_count");
+                let tcp_total = tcp_timeouts + tcp_alive;
                 let verdict = if distinct_asn >= 3 && fail_count >= 5 && ratio >= 0.8 {
                     "blocked"
                 } else if distinct_clients >= 5 && fail_count >= 5 && ratio >= 0.8 {
                     "blocked_single_asn"
+                } else if awg && tcp_total >= 2 && tcp_timeouts == tcp_total && udp_noanswer == udp_total {
+                    "blocked_awg"
+                } else if !awg && fail_count >= 3 && ratio >= 0.8 {
+                    "blocked_single_vantage"
+                } else if ok_count >= 3 && fail_count == 0 {
+                    "ok"
                 } else {
                     "unknown"
                 };
@@ -983,6 +1022,9 @@ impl PgReport {
                     "skipped": r.get::<_, i64>("skipped_count"),
                     "inconclusive": r.get::<_, i64>("inconclusive_count"),
                     "icmp_fail": r.get::<_, i64>("icmp_fail"),
+                    "tcp_alive": tcp_ok + tcp_refused,
+                    "udp_noanswer": udp_noanswer,
+                    "udp_total": udp_total,
                     "first_at": r.get::<_, DateTime<Utc>>("first_at"),
                     "last_at": r.get::<_, DateTime<Utc>>("last_at"),
                     "fail_ratio": (ratio * 100.0).round() / 100.0,
@@ -1007,9 +1049,9 @@ impl PgReport {
             .execute(
                 r#"
                 INSERT INTO support_messages (
-                    id, subscription_id, support_tag, message, lang, attach_report,
+                    id, subscription_id, support_tag, message, contact, lang, attach_report,
                     app_version, platform, os, client_country, report_id
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text::char(2),$11)
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::char(2),$12)
                 ON CONFLICT (id) DO NOTHING
                 "#,
                 &[
@@ -1017,6 +1059,7 @@ impl PgReport {
                     &m.subscription_id,
                     &m.support_tag,
                     &m.message,
+                    &m.contact,
                     &m.lang,
                     &m.attach_report,
                     &m.app_version,
@@ -1046,7 +1089,7 @@ impl PgReport {
         let rows = client
             .query(
                 r#"
-                SELECT id, subscription_id, support_tag, message, lang, attach_report,
+                SELECT id, subscription_id, support_tag, message, contact, lang, attach_report,
                        app_version, platform, created_at, delivery_error
                   FROM support_messages
                  WHERE delivered_at IS NULL
@@ -1078,6 +1121,7 @@ impl PgReport {
                     subscription_id: r.get("subscription_id"),
                     support_tag: r.get("support_tag"),
                     message: r.get("message"),
+                    contact: r.get("contact"),
                     lang: r.get("lang"),
                     attach_report: r.get("attach_report"),
                     app_version: r.get("app_version"),
@@ -1140,7 +1184,7 @@ impl PgReport {
         let rows = client
             .query(
                 r#"
-                SELECT id, subscription_id, support_tag, message, lang, attach_report,
+                SELECT id, subscription_id, support_tag, message, contact, lang, attach_report,
                        app_version, platform, os, client_country, report_id,
                        delivered_at, delivery_error, created_at
                   FROM support_messages
@@ -1162,6 +1206,7 @@ impl PgReport {
                     "subscription_id": r.get::<_, Option<uuid::Uuid>>("subscription_id"),
                     "support_tag": r.get::<_, Option<String>>("support_tag"),
                     "message": r.get::<_, String>("message"),
+                    "contact": r.get::<_, Option<String>>("contact"),
                     "lang": r.get::<_, Option<String>>("lang"),
                     "attach_report": r.get::<_, bool>("attach_report"),
                     "app_version": r.get::<_, Option<String>>("app_version"),

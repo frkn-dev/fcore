@@ -106,9 +106,22 @@ VLESS-пул возможным. Цена — ключ лежит на всех 
 ```
 
 - `path` и `tlsSettings.serverName` обязательны: без них карточка не выдаётся (в лог — warn).
-- `host` и `sni` в payload = `serverName`; порт — `inbound.port`; `endpoint` — IP ноды.
-- `mode`, `alpn`, `padding` необязательны: не объявлены — полей в payload нет (клиент берёт свои
-  дефолты). `padding` проходит как есть, только если есть все три поля.
+- **`server` и `port` в payload — адрес, куда клиент ДИАЛИТ**: `server` = `tlsSettings.serverName`
+  (домен CDN), `port` = `inbound.port`. Это ровно то, что v1 писал в ссылке
+  (`vless://<uuid>@bs.frkn.org:443?…`). `endpoint` карточки остаётся IP ноды и читается
+  клиентом **только если** `server` не задан; клиент, который диалит IP вместо имени, теряет
+  весь смысл транспорта (xhttp-CDN маскируется под HTTPS к домену) и обходит то, что стоит
+  перед именем. Проверка: параметры карточки обязаны совпадать поле-в-поле с v1-ссылкой
+  (`dial`, `host`, `sni`, `path`, `type`, `security`, `mode`, `extra`).
+- `host` и `sni` в payload = `serverName`; `mode`, `alpn`, `extra` необязательны: не объявлены —
+  полей в payload нет (клиент берёт свои дефолты). `extra` проходит как есть.
+- **api всегда дописывает в `extra` две вещи: `uplinkHTTPMethod: "GET"` и
+  `uplinkDataPlacement: "header"`.** Это не вкусовщина: CDN-вход (Yandex Cloud CDN,
+  `repo2.frkn.org`) отвечает `413 Request Entity Too Large` на любой запрос **с телом**, а
+  `packet-up` по умолчанию отправляет uplink как GET **с телом** — туннель молча не поднимается
+  (`failed to send upload > bad status code:413`). С `uplinkDataPlacement: header` данные едут в
+  заголовках `X-Data-*`, тела нет, CDN их пропускает. Нода читает все три варианта размещения
+  (`auto`), поэтому та же карточка работает и при прямом диале origin'а.
 - `uuid` = id живого VLESS-коннекта подписки в этом env; коннекта нет — карточки нет.
 
 ## 5. Что это меняет в api

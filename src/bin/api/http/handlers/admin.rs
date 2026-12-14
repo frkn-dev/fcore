@@ -141,6 +141,101 @@ fn node_protocols(node: &Node) -> Vec<String> {
     out
 }
 
+/// One probe target for the RF availability watcher: an (env, address, port,
+/// protocol) tuple the client probes from its vantage. `addresses` carries
+/// every entry IP of the node (`node_ips` when declared, else the primary);
+/// each one is probed separately because a host is only as reachable as the
+/// worst address it advertises.
+#[derive(Serialize)]
+pub struct ProbeTarget {
+    pub env: String,
+    pub hostname: String,
+    pub label: String,
+    pub country: String,
+    pub pool: Option<String>,
+    pub status: NodeStatus,
+    pub addresses: Vec<String>,
+    pub ports: Vec<ProbePort>,
+}
+
+#[derive(Serialize)]
+pub struct ProbePort {
+    pub port: i32,
+    pub protocol: String,
+}
+
+#[derive(Serialize)]
+pub struct ProbeTargetList {
+    pub targets: Vec<ProbeTarget>,
+}
+
+/// `GET /admin/api/probe-targets` — inventory for the availability watcher.
+/// Unlike `/status` this lists premium and personal slots too: the watcher
+/// needs every address we may hand to a user, offline nodes included (an
+/// offline row still deserves a probe so a recovery is seen).
+pub async fn admin_api_probe_targets_handler<N, C, S>(
+    memory: MemSync<N, C, S>,
+    admin_enabled: bool,
+    admin_token: String,
+    auth_header: Option<String>,
+) -> Result<Box<dyn warp::Reply + Send>, warp::Rejection>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq,
+{
+    if !admin_enabled {
+        return Ok(not_found());
+    }
+    if !check_token(auth_header, &admin_token) {
+        return Ok(unauthorized());
+    }
+
+    let mem = memory.memory.read().await;
+    let targets: Vec<ProbeTarget> = mem
+        .nodes
+        .iter_nodes()
+        .map(|(_id, node)| {
+            let ports = {
+                let mut ports: Vec<ProbePort> = node
+                    .inbounds
+                    .values()
+                    .map(|i| ProbePort {
+                        port: i.port as i32,
+                        protocol: serde_json::to_value(i.tag)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_else(|| format!("{:?}", i.tag)),
+                    })
+                    .collect();
+                ports.sort_by(|a, b| (a.port, &a.protocol).cmp(&(b.port, &b.protocol)));
+                ports.dedup_by(|a, b| a.port == b.port && a.protocol == b.protocol);
+                ports
+            };
+            ProbeTarget {
+                env: node.env.to_string(),
+                hostname: node.hostname.clone(),
+                label: node.label.clone(),
+                country: node.country.clone(),
+                pool: node.pool.clone(),
+                status: node.status,
+                addresses: node.entry_ips(),
+                ports,
+            }
+        })
+        .collect();
+    drop(mem);
+
+    Ok(Box::new(warp::reply::json(&ProbeTargetList { targets })))
+}
+
 #[derive(Serialize)]
 pub struct AdminConnectionList {
     pub connections: Vec<AdminConnection>,
@@ -1203,7 +1298,12 @@ where
     // the admin delete revokes the conns, but a live `share_tokens` row would
     // start serving again the moment the subscription is restored (the link
     // only 404s because the sub leaves the cache). Revoke them with it.
-    match memory.db.share().revoke_by_subscription(&subscription_id).await {
+    match memory
+        .db
+        .share()
+        .revoke_by_subscription(&subscription_id)
+        .await
+    {
         Ok(0) => {}
         Ok(n) => info!(
             "Deleted subscription {}: revoked {} share token(s)",
@@ -2025,7 +2125,6 @@ where
         "enabled": req.enabled,
     }))))
 }
-
 
 /// `DELETE /admin/api/shards/{env}` — forget a shard (its policy and its address
 /// blocks). Refused while nodes or live peers still sit there, unless `force`.

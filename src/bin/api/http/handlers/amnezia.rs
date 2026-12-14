@@ -2,9 +2,8 @@ use super::{resolve_serving_access, serving_access, ServingAccess};
 use crate::sync::MemSync;
 use base64::Engine;
 use fcore::{
-    Endpoint,
     http::helpers as http, Connection, ConnectionApiOperations, ConnectionBaseOperations,
-    ConnectionStorageApiOperations, InboundConnLink, MetricStorage, NodeStatus,
+    ConnectionStorageApiOperations, Endpoint, InboundConnLink, MetricStorage, NodeStatus,
     NodeStorageOperations, SubscriptionOperations, SubscriptionStorageOperations, Tag,
     DEFAULT_NODE_WEIGHT,
 };
@@ -1481,7 +1480,9 @@ where
                 return Ok(http::not_found("share_not_found").into_response());
             };
             match memory.db.share().get(&token).await {
-                Ok(Some(row)) if row.revoked_at.is_none() => Some(row),
+                Ok(Some(row)) if row.revoked_at.is_none() && row.suspended_at.is_none() => {
+                    Some(row)
+                }
                 Ok(_) => return Ok(http::not_found("share_not_found").into_response()),
                 Err(e) => {
                     tracing::error!("services: share lookup failed: {}", e);
@@ -1492,7 +1493,7 @@ where
         None => None,
     };
     if let Some(row) = &share_row {
-        if row.kind != share::SHARE_KIND_SUB {
+        if row.kind != share::SHARE_KIND_SUB && row.kind != share::SHARE_KIND_ALL {
             return Ok(share::forbidden("share_token is only valid for /v1/config"));
         }
     }
@@ -1530,6 +1531,23 @@ where
         .as_ref()
         .and_then(|sub| sub.expires_at().map(|d| d.to_rfc3339()));
     let conns = match &share_row {
+        // A kind=all token shares the whole subscription: the recipient gets
+        // the owner's entire live connection set, same view the owner has.
+        // A suspended/expired token 404s above and never reaches here.
+        Some(row) if row.kind == share::SHARE_KIND_ALL => sub_id
+            .and_then(|sub_id| mem.connections.get_by_subscription_id(&sub_id))
+            .map(|cs| {
+                cs.into_iter()
+                    .filter(|(conn_id, _)| {
+                        !share::is_share_connection(&mem.share_conns, conn_id)
+                            && main_feed_connection_visible(
+                                &mem.main_feed_excluded_conns,
+                                conn_id,
+                                true,
+                            )
+                    })
+                    .collect::<Vec<_>>()
+            }),
         Some(row) => mem
             .connections
             .get(&row.connection_id)
@@ -1771,7 +1789,7 @@ fn gzip_json(value: &serde_json::Value) -> Result<Vec<u8>, fcore::Error> {
 /// 402 Payment Required for an expired/revoked subscription — the body is
 /// encrypted by the envelope like a normal 200 response, so the client can
 /// show a paywall instead of a generic error.
-fn subscription_expired_response(
+pub(crate) fn subscription_expired_response(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> warp::reply::Response {
     let end_date = expires_at.map(|d| d.to_rfc3339()).unwrap_or_default();
@@ -3011,7 +3029,11 @@ mod tests {
             },
         ];
         let ports = node_ports_of_members(&[&overridden], Tag::Wireguard);
-        assert_eq!(ports.get("93.89.220.48"), Some(&443), "no override -> inbound port");
+        assert_eq!(
+            ports.get("93.89.220.48"),
+            Some(&443),
+            "no override -> inbound port"
+        );
         assert_eq!(ports.get("93.89.220.49"), Some(&8443), "declared port wins");
     }
 

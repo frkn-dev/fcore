@@ -192,9 +192,7 @@ mod tests {
 
     /// What the app's GatewayController puts on the wire: an RSA-wrapped
     /// `{aes_key, aes_iv}` plus the AES-256-CBC body.
-    fn envelope(
-        plaintext: serde_json::Value,
-    ) -> (PKey<Private>, serde_json::Value, AesContext) {
+    fn envelope(plaintext: serde_json::Value) -> (PKey<Private>, serde_json::Value, AesContext) {
         let key = PKey::from_rsa(Rsa::generate(2048).expect("rsa")).expect("pkey");
         let aes_key = vec![7u8; 32];
         // The client sends a 32-byte IV; AES-256-CBC uses the first 16 bytes.
@@ -213,7 +211,11 @@ mod tests {
         let rsa = key.rsa().expect("rsa half");
         let mut wrapped = vec![0u8; rsa.size() as usize];
         let written = rsa
-            .public_encrypt(key_json.to_string().as_bytes(), &mut wrapped, Padding::PKCS1)
+            .public_encrypt(
+                key_json.to_string().as_bytes(),
+                &mut wrapped,
+                Padding::PKCS1,
+            )
             .expect("rsa encrypt");
         wrapped.truncate(written);
 

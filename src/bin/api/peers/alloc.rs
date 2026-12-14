@@ -91,10 +91,7 @@ pub fn next_block(pool: &IpAddrMask, taken: &[IpAddrMask], prefix: u8) -> Option
 
     for index in 0..count {
         let net = base.checked_add(index * step)?;
-        let candidate = IpAddrMask::new(
-            std::net::IpAddr::V4(Ipv4Addr::from(net)),
-            prefix,
-        );
+        let candidate = IpAddrMask::new(std::net::IpAddr::V4(Ipv4Addr::from(net)), prefix);
         if !taken.iter().any(|used| overlaps(used, &candidate)) {
             return Some(candidate);
         }
@@ -191,7 +188,11 @@ mod tests {
         assert_eq!(allocatable(&blocks), 227);
 
         // Two blocks add up, a /32 carries nothing.
-        let two = vec![block("10.88.0.0/24"), block("10.89.0.0/24"), block("10.90.0.5/32")];
+        let two = vec![
+            block("10.88.0.0/24"),
+            block("10.89.0.0/24"),
+            block("10.90.0.5/32"),
+        ];
         assert_eq!(total_hosts(&two), 506);
         assert_eq!(allocatable(&two), 455);
     }

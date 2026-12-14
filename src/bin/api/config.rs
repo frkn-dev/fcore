@@ -72,6 +72,7 @@ impl Settings for ServiceSettings {
         validate_entitlements(
             self.service.enabled_conns.as_ref(),
             &self.service.env_proto_templates.clone().unwrap_or_default(),
+            &self.service.included_envs,
         )?;
 
         Ok(())
@@ -91,6 +92,7 @@ impl Settings for ServiceSettings {
 fn validate_entitlements(
     enabled_conns: Option<&HashMap<Env, Vec<Tag>>>,
     templates: &HashMap<Env, Vec<Tag>>,
+    included_envs: &[Env],
 ) -> Result<()> {
     for env in [Env::Gaming, Env::BsPrem] {
         if enabled_conns.is_some_and(|enabled| enabled.contains_key(&env)) {
@@ -108,6 +110,22 @@ fn validate_entitlements(
                 "service.env_proto_templates['{}'] is empty: name the protocols of env '{}'",
                 env, env
             )));
+        }
+    }
+
+    // An included env is granted on every classic purchase, so it must name at
+    // least one protocol: an empty grant is a right nobody can use, and the
+    // buyer would pay for a shard that never shows up as a card.
+    for env in included_envs {
+        match templates.get(env) {
+            Some(tags) if !tags.is_empty() => {}
+            _ => {
+                return Err(fcore::Error::Custom(format!(
+                    "service.included_envs names '{}', but env_proto_templates has no (non-empty) \
+                     template for it: every classic purchase would get a grant with no protocol",
+                    env
+                )))
+            }
         }
     }
 
@@ -378,6 +396,16 @@ pub struct ServiceConfig {
     /// partial subscription.
     #[serde(default)]
     pub env_proto_templates: Option<HashMap<Env, Vec<Tag>>>,
+    /// Shards every classic purchase also gets, on top of the shard its plan
+    /// assigns (`bs0001` today). The protocols come from
+    /// [`ServiceConfig::env_proto_templates`], so an env listed here without a
+    /// template is a configuration error: the activation would silently hand
+    /// out a grant with no protocol, i.e. no card.
+    ///
+    /// Only the classic (time-based) offer includes these — a `lite` traffic
+    /// pack does not, and a single-env product (`gaming`, `bs-prem`) does not.
+    #[serde(default)]
+    pub included_envs: Vec<Env>,
     #[serde(default = "default_log_level")]
     pub log_level: String,
     pub updates_endpoint_zmq: String,
@@ -597,6 +625,7 @@ impl ServiceConfig {
             enabled_conns: self.enabled_conns.clone(),
             lite_enabled_conns: self.lite_enabled_conns.clone(),
             env_proto_templates: self.env_proto_templates.clone().unwrap_or_default(),
+            included_envs: self.included_envs.clone(),
         }
     }
 }
@@ -738,29 +767,42 @@ mod tests {
 
     #[test]
     fn accepts_a_consistent_table() {
-        assert!(validate_entitlements(None, &templates()).is_ok());
+        assert!(validate_entitlements(None, &templates(), &[]).is_ok());
         // A deployment that does not sell the extra envs yet may omit them.
-        assert!(validate_entitlements(None, &HashMap::new()).is_ok());
+        assert!(validate_entitlements(None, &HashMap::new(), &[]).is_ok());
     }
 
     #[test]
     fn rejects_empty_template() {
         let mut empty = templates();
         empty.insert(Env::Gaming, vec![]);
-        assert!(validate_entitlements(None, &empty).is_err());
+        assert!(validate_entitlements(None, &empty, &[]).is_err());
     }
 
     #[test]
     fn rejects_gaming_or_bs_prem_in_classic_map() {
         let mut enabled = HashMap::new();
         enabled.insert(Env::Gaming, vec![Tag::AmneziaWg]);
-        assert!(validate_entitlements(Some(&enabled), &templates()).is_err());
+        assert!(validate_entitlements(Some(&enabled), &templates(), &[]).is_err());
 
         // A plain classic map (dev/ru/wl only) is fine.
         let mut ok = HashMap::new();
         ok.insert(Env::Dev, vec![Tag::Hysteria2]);
         ok.insert(Env::Wl, vec![Tag::VlessXhttpCdn]);
-        assert!(validate_entitlements(Some(&ok), &templates()).is_ok());
+        assert!(validate_entitlements(Some(&ok), &templates(), &[]).is_ok());
+    }
+
+    /// An included env without a protocol template is a config error: the
+    /// purchase would get a grant nobody can dial.
+    #[test]
+    fn rejects_included_env_without_template() {
+        let slon: Env = "bs0001".parse().unwrap();
+
+        let mut with_slon = templates();
+        with_slon.insert(slon.clone(), vec![Tag::VlessXhttpCdn]);
+        assert!(validate_entitlements(None, &with_slon, &[slon.clone()]).is_ok());
+
+        assert!(validate_entitlements(None, &templates(), &[slon]).is_err());
     }
 
     #[test]
@@ -824,7 +866,9 @@ mod tests {
 
     #[test]
     fn peer_traffic_interval_inherits_the_connection_key() {
-        let cfg = tasks_from(&format!("{TASKS_REQUIRED}\ntraffic_persist_interval_sec = 600\n"));
+        let cfg = tasks_from(&format!(
+            "{TASKS_REQUIRED}\ntraffic_persist_interval_sec = 600\n"
+        ));
         assert_eq!(cfg.traffic_persist_interval_sec, 600);
         assert_eq!(cfg.peer_traffic_interval_sec(), 600);
     }

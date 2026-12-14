@@ -254,6 +254,18 @@ where
                 }
             });
 
+            // Whole-subscription share links: suspend on owner non-payment /
+            // link expiry / traffic exhaustion, restore on renewal. Cheapest
+            // possible cadence is fine — the serving path re-checks too.
+            spawn_task("enforce_share_links", {
+                let interval = self.settings.tasks.traffic_limit_interval_sec;
+                let service = Arc::clone(&self);
+
+                async move {
+                    service.enforce_share_links(interval).await;
+                }
+            });
+
             // Installations nobody uses any more: without this the device cap
             // of a subscription fills with phones that were wiped long ago.
             spawn_task("reap_stale_devices", {

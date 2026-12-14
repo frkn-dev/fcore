@@ -31,17 +31,18 @@ use super::super::super::{
     },
 };
 
-pub(crate) use super::super::super::postgres::share::{SHARE_KIND_CONN, SHARE_KIND_SUB};
+pub(crate) use super::super::super::postgres::share::{SHARE_KIND_ALL, SHARE_KIND_CONN, SHARE_KIND_SUB};
 use super::super::request::{EnvFilter, ShareFeedQuery, SubscriptionInfoRequest, TagReq};
 use super::amnezia::{
-    build_gateway_config_response, extract_subscription_id, GatewayConfigParams,
+    build_gateway_config_response, extract_subscription_id, subscription_expired_response,
+    GatewayConfigParams,
     GatewayConfigRequest,
 };
 use super::connection::create_connection_inner;
 use super::subscription::{conn_link_label, subscription_feed_inner, ShareFeedScope};
 
 /// Per-subscription cap on active (non-revoked) share tokens.
-pub const MAX_SHARES_PER_SUBSCRIPTION: i64 = 20;
+pub const MAX_SHARES_PER_SUBSCRIPTION: i64 = 10;
 
 /// service_type reported to share recipients — the same type the owner's
 /// Premium card carries in /v1/services, so the app renders the imported
@@ -282,6 +283,22 @@ pub(crate) fn mint_decision(has_active_triple: bool, active_count: i64) -> MintD
     }
 }
 
+/// Result of the enforcement check for one live kind=all token.
+pub(crate) enum ShareSuspend {
+    Fine,
+    /// The link itself expired (its own expires_at).
+    Expired,
+    /// The recipient's devices burned through the link's traffic limit.
+    TrafficExhausted,
+}
+
+/// One-token enforcement of a kind=all link: its own expiry against now.
+/// The traffic half needs a DB read (peer_traffic of the recipient's
+/// devices) and lives in the enforcement tick, not here.
+pub(crate) fn share_all_expired(row: &crate::postgres::share::ShareTokenRow, now: DateTime<Utc>) -> bool {
+    row.expires_at.is_some_and(|e| e < now)
+}
+
 // ============================================================================
 // Requests
 // ============================================================================
@@ -325,6 +342,22 @@ pub struct MgmtSharedSubRequest {
     pub subscription_id: uuid::Uuid,
     pub env: String,
     pub proto: String,
+}
+
+/// POST /share/all (mgmt) — share the **whole subscription**: the recipient
+/// sees every env the owner can serve, not one region. Optional limits set
+/// at mint time: `days` (link lifetime from now), `gb` (recipient traffic),
+/// `devices` (recipient device cap).
+#[derive(Debug, Deserialize)]
+pub struct MgmtShareAllRequest {
+    pub subscription_id: uuid::Uuid,
+    pub label: String,
+    #[serde(default)]
+    pub days: Option<i64>,
+    #[serde(default)]
+    pub gb: Option<i64>,
+    #[serde(default)]
+    pub devices: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -625,6 +658,11 @@ where
             created_at: Utc::now(),
             last_used_at: None,
             revoked_at: None,
+            expires_at: None,
+            traffic_limit: None,
+            max_devices: None,
+            suspended_at: None,
+            suspend_reason: None,
         };
 
         match db.insert(&row).await {
@@ -719,8 +757,14 @@ where
                 "share_token": r.token,
                 "label": r.label,
                 "node_id": r.node_id,
+                "kind": r.kind,
                 "created_at": fmt_ts(&r.created_at),
                 "last_used_at": r.last_used_at.as_ref().map(fmt_ts),
+                "expires_at": r.expires_at.as_ref().map(fmt_ts),
+                "traffic_limit": r.traffic_limit,
+                "max_devices": r.max_devices,
+                "suspended": r.suspended_at.is_some(),
+                "suspend_reason": r.suspend_reason,
             })
         })
         .collect();
@@ -875,9 +919,9 @@ where
     };
 
     let row = match memory.db.share().get(&token).await {
-        Ok(Some(row)) if row.revoked_at.is_none() => row,
+        Ok(Some(row)) if row.revoked_at.is_none() && row.suspended_at.is_none() => row,
         Ok(_) => {
-            warn!("share config: unknown/revoked token from {}", ip);
+            warn!("share config: unknown/revoked/suspended token from {}", ip);
             return share_not_found();
         }
         Err(e) => {
@@ -885,6 +929,15 @@ where
             return http::internal_error("share lookup failed").into_response();
         }
     };
+
+    // A kind=all token is not pinned to one connection: the recipient asks
+    // for a region (service_protocol + optional country/node) and gets the
+    // owner's view of it, built by the same builder the owner's own client
+    // goes through. The full-subscription path lives further down.
+    if row.kind == SHARE_KIND_ALL {
+        return gateway_share_all_config_handler(req, row, memory, remote, x_forwarded_for,
+            rate_limiter).await;
+    }
 
     // A pinned token serves exactly its node. An env-wide token lets the
     // gateway choose, but the node is resolved here: the display fields
@@ -969,6 +1022,83 @@ where
                 }
             });
 
+            warp::reply::json(&resp).into_response()
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// POST /v1/config under a kind=all share token: the recipient picked a
+/// region from /v1/services and asks for a config in it. The owner's live
+/// connection set is the candidate list — the same builder, the same paywall
+/// decisions, no child connection of our own.
+async fn gateway_share_all_config_handler<N, C, S>(
+    req: GatewayConfigRequest,
+    row: crate::postgres::share::ShareTokenRow,
+    memory: MemSync<N, C, S>,
+    remote: Option<SocketAddr>,
+    x_forwarded_for: Option<String>,
+    rate_limiter: Arc<RateLimiter>,
+) -> warp::reply::Response
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq,
+    Connection: From<C>,
+{
+    let ip = client_ip(remote, x_forwarded_for.as_deref());
+    if !rate_limiter.check(ip) {
+        return too_many_requests();
+    }
+
+    let sub_id = row.subscription_id;
+    // The owner's own paywall governs: an unpaid owner suspends the link via
+    // the tick, but a fresh config request still re-checks here so a lapse
+    // between ticks cannot serve a config.
+    {
+        let mem = memory.memory.read().await;
+        let owner_paid = mem
+            .subscriptions
+            .find_by_id(&sub_id)
+            .is_some_and(|sub| sub.is_active());
+        if !owner_paid {
+            warn!(
+                "share config: owner {} not active, refusing kind=all token",
+                sub_id
+            );
+            return subscription_expired_response(None);
+        }
+    }
+
+    let service_protocol = req.service_protocol.as_deref().unwrap_or("");
+    let params = GatewayConfigParams {
+        service_protocol,
+        service_type: SHARE_SERVICE_TYPE,
+        user_country_code: req.user_country_code.as_deref(),
+        server_country_code: req.server_country_code.as_deref(),
+        connection_id: req.connection_id,
+        node_id: req.node_id,
+    };
+
+    match build_gateway_config_response(&memory, &sub_id, &params, false, &[]).await {
+        Ok(mut resp) => {
+            resp.share_label = Some(row.label.clone());
+            resp.service_type = Some(SHARE_SERVICE_TYPE.to_string());
+            resp.plan = Some(SHARE_PLAN.to_string());
+            let token = row.token.clone();
+            let db = memory.db.clone();
+            tokio::spawn(async move {
+                if let Err(e) = db.share().touch_last_used(&token).await {
+                    warn!("share last_used_at update failed: {}", e);
+                }
+            });
             warp::reply::json(&resp).into_response()
         }
         Err(resp) => resp,
@@ -1289,6 +1419,134 @@ where
         )),
         Err(resp) => Ok(resp),
     }
+}
+
+/// POST /share/all — mint (idempotently per label) a whole-subscription
+/// link. The token carries no child connection: the recipient's /v1/services
+/// and /v1/config resolve against the owner's live subscription, so the
+/// recipient always sees exactly what the owner sees (new pools included).
+/// Optional limits ride on the row and are enforced by the share tick.
+pub async fn mgmt_share_all_mint_handler<N, C, S>(
+    req: MgmtShareAllRequest,
+    memory: MemSync<N, C, S>,
+    base_url: String,
+) -> Result<warp::reply::Response, warp::Rejection>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq + From<Subscription>,
+{
+    let Ok(label) = normalize_share_label(&req.label) else {
+        return Ok(http::bad_request("invalid_label").into_response());
+    };
+    if req.days.map(|d| d <= 0).unwrap_or(false)
+        || req.gb.map(|g| g <= 0).unwrap_or(false)
+        || req.devices.map(|d| d <= 0).unwrap_or(false)
+    {
+        return Ok(http::bad_request("invalid_limit").into_response());
+    }
+
+    // The subscription must exist. A whole-subscription share of an own-node
+    // account shares the account, not the nodes: recipients follow the
+    // shared envs only.
+    {
+        let mem = memory.memory.read().await;
+        if mem.subscriptions.find_by_id(&req.subscription_id).is_none() {
+            return Ok(http::not_found("subscription_not_found").into_response());
+        }
+    }
+
+    let db = memory.db.share();
+    // Idempotent per label: the same name returns the live link with its
+    // original limits (limits are set at mint, not rewritten by re-share).
+    match db.find_active_all(&req.subscription_id, &label).await {
+        Ok(Some(row)) => {
+            return Ok(mint_response(
+                &base_url,
+                &row.token,
+                &row.label,
+                &row.created_at,
+                SHARE_KIND_ALL,
+            ))
+        }
+        Ok(None) => {}
+        Err(e) => {
+            error!("share all mint: lookup failed for sub {}: {}", req.subscription_id, e);
+            return Ok(http::internal_error("share lookup failed").into_response());
+        }
+    }
+
+    let active_count = match db.count_active(&req.subscription_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            error!("share all mint: count failed for sub {}: {}", req.subscription_id, e);
+            return Ok(http::internal_error("share lookup failed").into_response());
+        }
+    };
+    if active_count >= MAX_SHARES_PER_SUBSCRIPTION {
+        return Ok(http::conflict("share_limit_reached").into_response());
+    }
+
+    // A kind=all token needs no child connection: nothing to mint, nothing
+    // to revoke — the enforcement tick flips the row's suspended_at.
+    let row = ShareTokenRow {
+        token: uuid::Uuid::new_v4().simple().to_string(),
+        subscription_id: req.subscription_id,
+        connection_id: uuid::Uuid::nil(),
+        node_id: None,
+        source_connection_id: None,
+        kind: SHARE_KIND_ALL.to_string(),
+        label: label.clone(),
+        created_at: Utc::now(),
+        last_used_at: None,
+        revoked_at: None,
+        expires_at: req
+            .days
+            .map(|d| Utc::now() + chrono::Duration::days(d)),
+        traffic_limit: req.gb.map(|g| g * 1024 * 1024 * 1024),
+        max_devices: req.devices,
+        suspended_at: None,
+        suspend_reason: None,
+    };
+
+    for _ in 0..3 {
+        match db.insert(&row).await {
+            Ok(true) => {
+                return Ok(mint_response(
+                    &base_url,
+                    &row.token,
+                    &row.label,
+                    &row.created_at,
+                    SHARE_KIND_ALL,
+                ))
+            }
+            Ok(false) => {
+                // Lost an insert race: answer with the winner's token.
+                return match db.find_active_all(&req.subscription_id, &label).await {
+                    Ok(Some(winner)) => Ok(mint_response(
+                        &base_url,
+                        &winner.token,
+                        &winner.label,
+                        &winner.created_at,
+                        SHARE_KIND_ALL,
+                    )),
+                    _ => Ok(http::internal_error("share mint failed").into_response()),
+                };
+            }
+            Err(e) => {
+                error!("share all mint: insert failed: {}", e);
+                return Ok(http::internal_error("share mint failed").into_response());
+            }
+        }
+    }
+    Ok(http::internal_error("share mint failed").into_response())
 }
 
 /// POST /share/revoke — revoke via mgmt auth. Revokes only when the token's

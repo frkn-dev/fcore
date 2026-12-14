@@ -548,7 +548,11 @@ fn resolve_card_inner(
             let Some((env_raw, pool)) = head.split_once(':') else {
                 return Err(CardError::BadCardId);
             };
-            (env_raw, proto_raw, (!pool.is_empty()).then(|| pool.to_string()))
+            (
+                env_raw,
+                proto_raw,
+                (!pool.is_empty()).then(|| pool.to_string()),
+            )
         }
         None => {
             let (Some(env_raw), Some(proto_raw)) = (env, proto) else {
@@ -801,7 +805,12 @@ async fn ensure_granted_creds<N, C, S>(
             None,
             None,
             Some("peers".to_string()),
-            false,
+            // A minted credential is the subscription's own default connection
+            // for the granted protocol — the same shape the v1 create path
+            // issues (unlabeled => include_in_main=true). `false` here pushed
+            // it out of the main feed, so the legacy /sub feed answered 404
+            // for a v2 premium slot that only had a minted token conn.
+            true,
         )
         .await
         {
@@ -810,10 +819,7 @@ async fn ensure_granted_creds<N, C, S>(
                 // the auth service is what validates them. Node-enforced
                 // protocols (vless) must go to the env stream the node
                 // subscribes to, or the credential never reaches xray.
-                let _ = memory
-                    .publisher
-                    .send_binary(&topic, bytes.as_ref())
-                    .await;
+                let _ = memory.publisher.send_binary(&topic, bytes.as_ref()).await;
 
                 tracing::info!(
                     subscription = %subscription_id,
@@ -855,8 +861,16 @@ async fn ensure_granted_creds<N, C, S>(
 /// }
 /// ```
 ///
-/// `host` and `sni` are the announced TLS name (the CDN edge the client dials;
-/// the node's own address stays the card `endpoint`).
+/// `server`/`port` are the address the client **dials**: the announced TLS
+/// name, never the node's own IP. v1 built exactly this link —
+/// `vless://<uuid>@bs.frkn.org:443?host=bs.frkn.org&sni=bs.frkn.org&…` — and
+/// the CDN entry point is that name: dialling the bare origin address is a
+/// fingerprint of its own and skips whatever fronts the name. The node's
+/// address stays in the card `endpoint`, which the app uses only when the
+/// payload names no `server`.
+///
+/// `host` and `sni` are the same announced name: `host` is the Host header,
+/// `sni` the TLS name.
 ///
 /// `extra` is forwarded **verbatim**. It is the transport's own knob bag, and
 /// the node is the side that enforces it: an inbound padded with
@@ -865,10 +879,7 @@ async fn ensure_granted_creds<N, C, S>(
 /// build translated it into `extra.padding{header,key,bytes}`) both lost the
 /// placement/method knobs and produced a shape xray does not read, which made
 /// every card of a padded pool dead on arrival.
-fn vless_xhttp_cdn_payload(
-    inbound: &fcore::Inbound,
-    uuid: &Uuid,
-) -> Option<serde_json::Value> {
+fn vless_xhttp_cdn_payload(inbound: &fcore::Inbound, uuid: &Uuid) -> Option<serde_json::Value> {
     let stream = inbound.stream_settings.as_ref()?;
     let transport = match stream.network {
         fcore::Network::Xhttp => "xhttp",
@@ -894,6 +905,12 @@ fn vless_xhttp_cdn_payload(
     payload.insert("host".to_string(), host.to_string().into());
     // The CDN terminates TLS under one name: `sni` is that same announcement.
     payload.insert("sni".to_string(), host.to_string().into());
+    // …and it is the name the client DIALS, exactly as v1 did
+    // (`vless://<uuid>@bs.frkn.org:443?…`). Without this the app falls back to
+    // the card `endpoint`, i.e. the node's own address, which is both a
+    // fingerprint of its own and a path around whatever fronts the name.
+    payload.insert("server".to_string(), host.to_string().into());
+    payload.insert("port".to_string(), inbound.port.into());
     if let Some(mode) = xhttp.mode.as_ref().filter(|mode| !mode.trim().is_empty()) {
         payload.insert("mode".to_string(), mode.clone().into());
     }
@@ -902,13 +919,31 @@ fn vless_xhttp_cdn_payload(
     }
     // The transport's knob bag, verbatim: the node enforces it, so the client
     // must send exactly what the node was configured with.
-    if let Some(extra) = xhttp
+    let mut extra = xhttp
         .extra
         .as_ref()
         .and_then(|extra| extra.as_object())
-        .filter(|extra| !extra.is_empty())
+        .cloned()
+        .filter(|extra| !extra.is_empty());
+
+    // A CDN that only serves GET (Yandex Cloud CDN answers 413 to any request
+    // with a body) still carries this transport, but only if the uplink rides
+    // in request headers: `packet-up` + `uplinkHTTPMethod: GET` +
+    // `uplinkDataPlacement: header`. With the default placement xray sends a
+    // GET *with* a body, the CDN rejects it with `413 Request Entity Too Large`
+    // and the tunnel never comes up — that is exactly how the old
+    // `repo2.frkn.org` entry point was configured to work.
+    //
+    // The node side reads header, cookie and body placements (`auto`), so the
+    // same card keeps working when the client dials the origin directly.
     {
-        payload.insert("extra".to_string(), serde_json::Value::Object(extra.clone()));
+        let bag = extra.get_or_insert_with(serde_json::Map::new);
+        bag.insert("uplinkHTTPMethod".to_string(), "GET".into());
+        bag.insert("uplinkDataPlacement".to_string(), "header".into());
+    }
+
+    if let Some(extra) = extra.filter(|extra| !extra.is_empty()) {
+        payload.insert("extra".to_string(), serde_json::Value::Object(extra));
     }
     Some(serde_json::Value::Object(payload))
 }
@@ -1019,9 +1054,7 @@ fn pool_cards<N: NodeStorageOperations>(
                     .entry_ips()
                     .into_iter()
                     .next()
-                    .or_else(|| {
-                        (!h2.host.trim().is_empty()).then(|| h2.host.clone())
-                    })
+                    .or_else(|| (!h2.host.trim().is_empty()).then(|| h2.host.clone()))
                     .unwrap_or_else(|| node.pool.clone().unwrap_or_default());
                 let sni = h2
                     .sni
@@ -1181,7 +1214,11 @@ fn cards_for_grants<N: NodeStorageOperations>(
                             "{:?} serving={} tags=[{}]",
                             node.status,
                             node.status.is_serving(),
-                            node.inbounds.keys().map(|t| t.to_string()).collect::<Vec<_>>().join(",")
+                            node.inbounds
+                                .keys()
+                                .map(|t| t.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",")
                         )
                     })
                     .collect();
@@ -1254,7 +1291,10 @@ where
 /// nobody serves. The limit is the `env_capacity` override when set, otherwise
 /// the **address budget** of the env (blocks minus the 10% reserve): peers are
 /// the resource that actually runs out, not subscription rows.
-pub(crate) async fn live_shards<N, C, S>(memory: &MemSync<N, C, S>, plan: &str) -> Vec<(String, i64)>
+pub(crate) async fn live_shards<N, C, S>(
+    memory: &MemSync<N, C, S>,
+    plan: &str,
+) -> Vec<(String, i64)>
 where
     N: NodeStorageOperations + Sync + Send + Clone + 'static,
     C: ConnectionApiOperations
@@ -1339,8 +1379,7 @@ pub(crate) async fn publish_peer<N, C, S>(
     memory: &MemSync<N, C, S>,
     action: fcore::Action,
     peer: &PeerRow,
-)
-where
+) where
     N: NodeStorageOperations + Sync + Send + Clone + 'static,
     C: ConnectionApiOperations
         + ConnectionBaseOperations
@@ -1576,7 +1615,8 @@ where
                     // Either the support tag or (subscription, device_uid)
                     // collided. A concurrent create of the same device is not
                     // an error: adopt the existing row.
-                    if let Ok(Some(existing)) = db.device_by_uid(subscription_id, device_uid).await {
+                    if let Ok(Some(existing)) = db.device_by_uid(subscription_id, device_uid).await
+                    {
                         device = Some(existing);
                         break;
                     }
@@ -1657,11 +1697,31 @@ where
         }
     }
 
-    {
+    // The in-memory map holds live rows only, so a blocked account looks
+    // exactly like an id that was never issued. Ask the database before
+    // answering "not found" — a customer who just got closed must not be told
+    // to re-add the subscription.
+    let known = {
         let mem = memory.memory.read().await;
-        match mem.subscriptions.find_by_id(&req.subscription_id) {
-            Some(sub) if !sub.is_deleted() => {}
-            _ => return refusal_reply(Refusal::NoSubscription),
+        mem.subscriptions
+            .find_by_id(&req.subscription_id)
+            .map(|sub| !sub.is_deleted())
+    };
+    match known {
+        Some(true) => {}
+        Some(false) => return refusal_reply(Refusal::SubscriptionBlocked),
+        None => {
+            let exists = memory
+                .db
+                .sub()
+                .exists_any(&req.subscription_id)
+                .await
+                .unwrap_or(false);
+            return refusal_reply(if exists {
+                Refusal::SubscriptionBlocked
+            } else {
+                Refusal::NoSubscription
+            });
         }
     }
 
@@ -1755,8 +1815,11 @@ where
     let (device_live, sub_live) = {
         let mem = memory.memory.read().await;
         (
-            mem.peers_state
-                .peers_of_device_key_in(&device.public_key, &env, pool.as_deref().unwrap_or("")),
+            mem.peers_state.peers_of_device_key_in(
+                &device.public_key,
+                &env,
+                pool.as_deref().unwrap_or(""),
+            ),
             mem.peers_state
                 .peers
                 .counts(&req.subscription_id, &device.id)
@@ -1930,11 +1993,31 @@ where
         return refusal_reply(Refusal::BadPublicKey);
     }
 
-    {
+    // The in-memory map holds live rows only, so a blocked account looks
+    // exactly like an id that was never issued. Ask the database before
+    // answering "not found" — a customer who just got closed must not be told
+    // to re-add the subscription.
+    let known = {
         let mem = memory.memory.read().await;
-        match mem.subscriptions.find_by_id(&req.subscription_id) {
-            Some(sub) if !sub.is_deleted() => {}
-            _ => return refusal_reply(Refusal::NoSubscription),
+        mem.subscriptions
+            .find_by_id(&req.subscription_id)
+            .map(|sub| !sub.is_deleted())
+    };
+    match known {
+        Some(true) => {}
+        Some(false) => return refusal_reply(Refusal::SubscriptionBlocked),
+        None => {
+            let exists = memory
+                .db
+                .sub()
+                .exists_any(&req.subscription_id)
+                .await
+                .unwrap_or(false);
+            return refusal_reply(if exists {
+                Refusal::SubscriptionBlocked
+            } else {
+                Refusal::NoSubscription
+            });
         }
     }
 
@@ -2173,7 +2256,8 @@ where
                 let (blocks_env, mut used) = {
                     let mem = memory.memory.read().await;
                     (
-                        mem.peers_state.block_masks_for(&target.env, Some(target.pool.as_str())),
+                        mem.peers_state
+                            .block_masks_for(&target.env, Some(target.pool.as_str())),
                         mem.peers_state.peers.used_in(&target.env),
                     )
                 };
@@ -2302,11 +2386,31 @@ where
         return refusal_reply(Refusal::BadPublicKey);
     }
 
-    {
+    // The in-memory map holds live rows only, so a blocked account looks
+    // exactly like an id that was never issued. Ask the database before
+    // answering "not found" — a customer who just got closed must not be told
+    // to re-add the subscription.
+    let known = {
         let mem = memory.memory.read().await;
-        match mem.subscriptions.find_by_id(&req.subscription_id) {
-            Some(sub) if !sub.is_deleted() => {}
-            _ => return refusal_reply(Refusal::NoSubscription),
+        mem.subscriptions
+            .find_by_id(&req.subscription_id)
+            .map(|sub| !sub.is_deleted())
+    };
+    match known {
+        Some(true) => {}
+        Some(false) => return refusal_reply(Refusal::SubscriptionBlocked),
+        None => {
+            let exists = memory
+                .db
+                .sub()
+                .exists_any(&req.subscription_id)
+                .await
+                .unwrap_or(false);
+            return refusal_reply(if exists {
+                Refusal::SubscriptionBlocked
+            } else {
+                Refusal::NoSubscription
+            });
         }
     }
 
@@ -2879,7 +2983,10 @@ where
         .await
     {
         Ok(row) => {
-            let used = db.used_bytes_for(req.subscription_id, &env, req.traffic_limit.is_some()).await.unwrap_or(0);
+            let used = db
+                .used_bytes_for(req.subscription_id, &env, req.traffic_limit.is_some())
+                .await
+                .unwrap_or(0);
             memory
                 .memory
                 .write()
@@ -3142,7 +3249,10 @@ pub(crate) async fn renew_grant_access<N, C, S>(
                         expires_at
                     );
                 }
-                state.peers_state.access.insert(subscription_id, renewed.row);
+                state
+                    .peers_state
+                    .access
+                    .insert(subscription_id, renewed.row);
             }
         }
         Err(err) => tracing::error!(
@@ -3586,10 +3696,7 @@ where
     }
     let traffic_bytes = req
         .traffic_bytes
-        .or_else(|| {
-            req.traffic_gib
-                .and_then(|gib| gib.checked_mul(GIB))
-        })
+        .or_else(|| req.traffic_gib.and_then(|gib| gib.checked_mul(GIB)))
         .filter(|bytes| *bytes > 0);
     if traffic_bytes.is_some_and(|bytes| bytes < 0) {
         return json_reply(
@@ -4154,9 +4261,7 @@ mod tests {
         assert_eq!(body["skipped"][0]["reason"], "card_kind_not_peer");
     }
 
-    use fcore::{
-        H2Settings, Inbound, Node, NodeStatus, NodeType, Tag, WgKeys, WireguardSettings,
-    };
+    use fcore::{H2Settings, Inbound, Node, NodeStatus, NodeType, Tag, WgKeys, WireguardSettings};
     use std::collections::BTreeMap;
 
     const H2_HOST: &str = "prem-0001.beacon.frkn.org";
@@ -4297,11 +4402,7 @@ mod tests {
             CardProto::Peer(PeerProto::Wireguard),
             None,
         );
-        assert_eq!(
-            cards.len(),
-            1,
-            "an offline self-hosted node keeps its card"
-        );
+        assert_eq!(cards.len(), 1, "an offline self-hosted node keeps its card");
     }
 
     /// A numbered self-hosted shard holds one node per pool: a node that
@@ -4354,19 +4455,37 @@ mod tests {
         ]);
 
         // hysteria2 is granted and announced -> a client_config card.
-        let cards = cards_for_grants(&nodes, &[grant(env.clone(), vec![Tag::Hysteria2])], &creds_with(&env, Tag::Hysteria2, SUB_TOKEN));
+        let cards = cards_for_grants(
+            &nodes,
+            &[grant(env.clone(), vec![Tag::Hysteria2])],
+            &creds_with(&env, Tag::Hysteria2, SUB_TOKEN),
+        );
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].card_id, "0001:prem:hysteria2");
         assert_eq!(cards[0].kind, CardKind::ClientConfig);
         assert_eq!(cards[0].nodes.len(), 1);
 
         // The peer protocol is granted but not announced -> no card.
-        let cards = cards_for_grants(&nodes, &[grant(env.clone(), vec![Tag::AmneziaPeer])], &HashMap::new());
-        assert!(cards.is_empty(), "an unannounced peer must not produce a card");
+        let cards = cards_for_grants(
+            &nodes,
+            &[grant(env.clone(), vec![Tag::AmneziaPeer])],
+            &HashMap::new(),
+        );
+        assert!(
+            cards.is_empty(),
+            "an unannounced peer must not produce a card"
+        );
 
         // hysteria2 is announced but not granted -> no card; the granted peer
         // protocol that IS announced keeps its card.
-        let cards = cards_for_grants(&nodes, &[grant(env.clone(), vec![Tag::AmneziaPeer, Tag::WireguardPeer])], &creds_with(&env, Tag::Hysteria2, SUB_TOKEN));
+        let cards = cards_for_grants(
+            &nodes,
+            &[grant(
+                env.clone(),
+                vec![Tag::AmneziaPeer, Tag::WireguardPeer],
+            )],
+            &creds_with(&env, Tag::Hysteria2, SUB_TOKEN),
+        );
         assert!(
             cards.iter().all(|card| card.proto != "hysteria2"),
             "an ungranted protocol must not produce a card"
@@ -4377,7 +4496,11 @@ mod tests {
         assert!(cards[0].nodes[0].payload.is_none());
 
         // Granted tags without a card implementation (VLESS, M3) are skipped.
-        let cards = cards_for_grants(&nodes, &[grant(env, vec![Tag::VlessXhttpCdn])], &HashMap::new());
+        let cards = cards_for_grants(
+            &nodes,
+            &[grant(env, vec![Tag::VlessXhttpCdn])],
+            &HashMap::new(),
+        );
         assert!(cards.is_empty());
     }
 
@@ -4387,7 +4510,11 @@ mod tests {
     fn hysteria2_card_matches_the_contract() {
         let env = Env::from_str("0001").unwrap();
         let nodes = storage(vec![node_with("0001", "prem", h2_inbound(8443, H2_HOST))]);
-        let cards = cards_for_grants(&nodes, &[grant(env.clone(), vec![Tag::Hysteria2])], &creds_with(&env, Tag::Hysteria2, SUB_TOKEN));
+        let cards = cards_for_grants(
+            &nodes,
+            &[grant(env.clone(), vec![Tag::Hysteria2])],
+            &creds_with(&env, Tag::Hysteria2, SUB_TOKEN),
+        );
         assert_eq!(cards.len(), 1);
 
         let card = serde_json::to_value(&cards[0]).unwrap();
@@ -4518,6 +4645,17 @@ mod tests {
         })
     }
 
+    /// The card's `extra` is the inbound's own bag plus the two uplink knobs the
+    /// api forces so the transport survives a GET-only CDN: the Yandex entry
+    /// point answers `413` to any request with a body, and the default
+    /// placement sends the uplink in the body even under `GET`.
+    fn card_extra() -> serde_json::Value {
+        let mut extra = xhttp_extra();
+        extra["uplinkHTTPMethod"] = serde_json::Value::from("GET");
+        extra["uplinkDataPlacement"] = serde_json::Value::from("header");
+        extra
+    }
+
     /// Built from the announcement JSON itself: the test then also proves the
     /// fields the card reads survive the wire shape the node registers with.
     fn vless_inbound(port: u16, stream: serde_json::Value) -> Inbound {
@@ -4574,9 +4712,11 @@ mod tests {
                         "path": "/downloads",
                         "host": XHTTP_HOST,
                         "sni": XHTTP_HOST,
+                        "server": XHTTP_HOST,
+                        "port": 443,
                         "mode": "packet-up",
                         "alpn": ["h2"],
-                        "extra": xhttp_extra()
+                        "extra": card_extra()
                     }
                 }]
             })
@@ -4594,21 +4734,21 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("extra");
-        let nodes = storage(vec![node_with(
-            "0001",
-            "prem",
-            vless_inbound(443, stream),
-        )]);
+        let nodes = storage(vec![node_with("0001", "prem", vless_inbound(443, stream))]);
         let creds = creds_with(&env, Tag::VlessXhttpCdn, SUB_TOKEN);
-        let cards = cards_for_grants(
-            &nodes,
-            &[grant(env, vec![Tag::VlessXhttpCdn])],
-            &creds,
-        );
+        let cards = cards_for_grants(&nodes, &[grant(env, vec![Tag::VlessXhttpCdn])], &creds);
         assert_eq!(cards.len(), 1);
         let card = serde_json::to_value(&cards[0]).unwrap();
         let payload = &card["nodes"][0]["payload"];
-        assert!(payload.get("extra").is_none(), "payload: {payload}");
+        // No transport bag of the node's own — but the uplink knobs are always
+        // there: a client behind a GET-only CDN sends its upload in headers.
+        assert_eq!(
+            payload["extra"],
+            serde_json::json!({
+                "uplinkHTTPMethod": "GET",
+                "uplinkDataPlacement": "header"
+            })
+        );
         // The rest of the contract still holds.
         assert_eq!(payload["path"], "/downloads");
         assert_eq!(payload["host"], XHTTP_HOST);
@@ -4638,10 +4778,7 @@ mod tests {
             &[grant(env, vec![Tag::VlessXhttpCdn])],
             &creds_with(&Env::from_str("0001").unwrap(), Tag::Hysteria2, SUB_TOKEN),
         );
-        assert!(
-            cards.is_empty(),
-            "a hysteria2 token is not a VLESS uuid"
-        );
+        assert!(cards.is_empty(), "a hysteria2 token is not a VLESS uuid");
     }
 
     /// The card can only carry what the node announces: without a path and the
@@ -4770,7 +4907,9 @@ mod tests {
             resolve_card_inner(&Some("0001:prem:vless".to_string()), None, None),
             Err(CardError::UnknownProto)
         );
-        assert!(resolve_card_inner(&Some("0001:prem:wireguard_peer".to_string()), None, None).is_ok());
+        assert!(
+            resolve_card_inner(&Some("0001:prem:wireguard_peer".to_string()), None, None).is_ok()
+        );
     }
 
     /// An old response has no `kind` and no `payload`: it must read as a peer
@@ -4821,7 +4960,10 @@ mod tests {
         assert!(!grant_is_bounded("payment", None, None));
 
         assert!(grant_is_bounded("payment", term, None), "a time plan");
-        assert!(grant_is_bounded("migration", None, Some(10 << 30)), "a volume pack");
+        assert!(
+            grant_is_bounded("migration", None, Some(10 << 30)),
+            "a volume pack"
+        );
         assert!(grant_is_bounded("install", None, None), "own node");
     }
 }

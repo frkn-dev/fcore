@@ -40,6 +40,13 @@ agw_private_key_path = "/etc/fcore/api/agw_private.pem"
 # partial subscription. Keeping the classic set working without these lines
 # is fine (deployments that do not sell gaming/bs-prem yet).
 # env_proto_templates = { gaming = ["AmneziaWg", "AmneziaWgMobile"], "bs-prem" = ["AmneziaWg"] }
+# Shards every classic purchase also gets, on top of the shard its plan
+# assigns (`bs0001` = BelySlon today). The protocols come from
+# env_proto_templates, so an env listed here needs a template there — the api
+# refuses to start otherwise. Only the classic (time-based) offer carries them:
+# lite traffic packs and the single-env products do not. A shard whose nodes
+# announce nothing grants nothing, so the line is safe before its nodes exist.
+# included_envs = ["bs0001"]
 # Labels on the client's service cards (/v1/services). Bare numbers only —
 # the client formats them itself. Defaults shown.
 # gateway_price_label = "500"

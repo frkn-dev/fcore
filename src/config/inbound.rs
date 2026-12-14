@@ -13,6 +13,12 @@ use crate::config::amnezia_wg::AmneziaWgSettings;
 use crate::config::h2::H2Settings;
 use crate::config::wireguard::WireguardSettings;
 
+/// Resolvers handed to a tunnel config when its inbound declares none.
+///
+/// The pair matches what the client app falls back to for a card without its
+/// own DNS, so a router config and the phone config behave the same.
+pub const DEFAULT_TUNNEL_DNS: &str = "1.1.1.1,1.0.0.1";
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
@@ -279,6 +285,16 @@ impl InboundConnLink for Inbound {
                     .map(|d| d.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
+                // A tunnel with no `DNS =` leaves the client on its own
+                // resolvers, and those are unreachable from the far side: the
+                // router connects, pings by IP, and resolves nothing ("nothing
+                // loads"). Every other transport ships resolvers, so default to
+                // the same pair the client app uses when a card carries none.
+                let dns = if dns.is_empty() {
+                    DEFAULT_TUNNEL_DNS.to_string()
+                } else {
+                    dns
+                };
 
                 let mut config = format!(
                     r#"[Interface]
@@ -291,9 +307,7 @@ Address = {client_ip}
                     config.push_str(&format!("MTU = {}\n", mtu));
                 }
 
-                if !dns.is_empty() {
-                    config.push_str(&format!("DNS = {}\n", dns));
-                }
+                config.push_str(&format!("DNS = {}\n", dns));
 
                 if let Some(obf) = &awg.obfuscation {
                     config.push_str(&format!(
@@ -415,6 +429,13 @@ PersistentKeepalive = {keepalive}
                     .map(|d| d.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
+                // Same reason as AWG above: an empty `DNS =` line leaves the
+                // client resolving through a resolver the tunnel cannot reach.
+                let dns = if dns.is_empty() {
+                    DEFAULT_TUNNEL_DNS.to_string()
+                } else {
+                    dns
+                };
 
                 let keepalive = wg.keepalive.unwrap_or(25);
 
@@ -821,6 +842,38 @@ mod tests {
 
         assert!(config.contains("RandomTrailers = on\n"), "config: {config}");
         assert!(config.contains("DisableCookies = on\n"), "config: {config}");
+    }
+
+    /// A tunnel config without `DNS =` makes the client resolve through a
+    /// resolver it cannot reach — the router connects, pings by IP and loads
+    /// nothing. The default must be present even when the inbound declares
+    /// no resolvers, and an explicit list must win over it.
+    #[test]
+    fn test_awg_dns_defaults_when_inbound_has_none() {
+        let conn_id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+
+        let empty = awg_inbound(None);
+        let config = empty
+            .amneziawg(&conn_id, &awg_conn(), "node", "node.example.com", "Test")
+            .unwrap();
+        assert!(
+            config.contains(&format!("DNS = {DEFAULT_TUNNEL_DNS}\n")),
+            "config: {config}"
+        );
+
+        let mut explicit = awg_inbound(None);
+        explicit.awg.as_mut().unwrap().interface.dns = vec![
+            "9.9.9.9".parse().unwrap(),
+            "149.112.112.112".parse().unwrap(),
+        ];
+        let config = explicit
+            .amneziawg(&conn_id, &awg_conn(), "node", "node.example.com", "Test")
+            .unwrap();
+        assert!(
+            config.contains("DNS = 9.9.9.9,149.112.112.112\n"),
+            "config: {config}"
+        );
+        assert!(!config.contains(DEFAULT_TUNNEL_DNS), "config: {config}");
     }
 
     #[test]

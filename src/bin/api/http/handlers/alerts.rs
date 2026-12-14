@@ -319,7 +319,11 @@ where
     let state = format!(
         "группа {group}: {}{}",
         event.label_ru(),
-        if reminder { " (напоминание)" } else { "" }
+        if reminder {
+            " (напоминание)"
+        } else {
+            ""
+        }
     );
     let subject = crate::alerts::email_subject_state(&node, event.emoji(), &state);
 

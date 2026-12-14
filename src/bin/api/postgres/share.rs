@@ -18,6 +18,7 @@ pub const ISSUED_VIA_SHARED_SUB: &str = "shared_sub";
 /// `sub` = a whole env+proto shared as a subscription.
 pub const SHARE_KIND_CONN: &str = "conn";
 pub const SHARE_KIND_SUB: &str = "sub";
+pub const SHARE_KIND_ALL: &str = "all";
 
 /// One minted share token row. The token is a scoped credential for exactly
 /// one child connection (`connection_id`). `node_id` set = the token is
@@ -40,6 +41,14 @@ pub struct ShareTokenRow {
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// Optional limits set at mint time (kind = 'all'). `None` = unlimited.
+    pub expires_at: Option<DateTime<Utc>>,
+    pub traffic_limit: Option<i64>,
+    pub max_devices: Option<i32>,
+    /// Set when the link stops serving without being revoked: the owner went
+    /// unpaid, the link expired or its traffic ran out. A renewal clears it.
+    pub suspended_at: Option<DateTime<Utc>>,
+    pub suspend_reason: Option<String>,
 }
 
 /// Persists share tokens. No in-memory sync on purpose: the token lookup
@@ -103,6 +112,23 @@ impl PgShare {
                 CREATE UNIQUE INDEX IF NOT EXISTS share_tokens_active_pair
                     ON share_tokens (source_connection_id, label)
                     WHERE revoked_at IS NULL AND node_id IS NULL;
+
+                -- Whole-subscription links (kind = 'all'): the recipient sees
+                -- every env the owner can serve. A kind=all token has neither
+                -- a child connection nor a source: the token itself is the
+                -- credential, scoped to the owner's whole subscription.
+                CREATE UNIQUE INDEX IF NOT EXISTS share_tokens_active_all
+                    ON share_tokens (subscription_id, label)
+                    WHERE revoked_at IS NULL AND kind = 'all';
+
+                -- Optional limits set at mint time. NULL = unlimited. A
+                -- suspended token (owner unpaid / limits hit) keeps its row,
+                -- so a renewal restores it without re-minting.
+                ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+                ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS traffic_limit BIGINT;
+                ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS max_devices INT;
+                ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+                ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS suspend_reason TEXT;
                 "#,
             )
             .await?;
@@ -122,6 +148,11 @@ impl PgShare {
             created_at: row.get("created_at"),
             last_used_at: row.get("last_used_at"),
             revoked_at: row.get("revoked_at"),
+            expires_at: row.try_get("expires_at").unwrap_or(None),
+            traffic_limit: row.try_get("traffic_limit").unwrap_or(None),
+            max_devices: row.try_get("max_devices").unwrap_or(None),
+            suspended_at: row.try_get("suspended_at").unwrap_or(None),
+            suspend_reason: row.try_get("suspend_reason").unwrap_or(None),
         }
     }
 
@@ -141,7 +172,8 @@ impl PgShare {
             .query_opt(
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
-                       source_connection_id, label, kind, created_at, last_used_at, revoked_at
+                       source_connection_id, label, kind, created_at, last_used_at, revoked_at,
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
                 FROM share_tokens
                 WHERE source_connection_id = $1
                   AND node_id IS NOT DISTINCT FROM $2
@@ -169,7 +201,8 @@ impl PgShare {
             .query_opt(
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
-                       source_connection_id, label, kind, created_at, last_used_at, revoked_at
+                       source_connection_id, label, kind, created_at, last_used_at, revoked_at,
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
                 FROM share_tokens
                 WHERE subscription_id = $1 AND label = $2 AND kind = 'sub'
                   AND revoked_at IS NULL
@@ -179,6 +212,123 @@ impl PgShare {
             .await?;
 
         Ok(row.map(Self::map_row))
+    }
+
+    /// Active (non-revoked) whole-subscription token for a label — the
+    /// idempotency hook of the kind=all mint.
+    pub async fn find_active_all(
+        &self,
+        subscription_id: &uuid::Uuid,
+        label: &str,
+    ) -> Result<Option<ShareTokenRow>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_opt(
+                r#"
+                SELECT token, subscription_id, connection_id, node_id,
+                       source_connection_id, label, kind, created_at, last_used_at, revoked_at,
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                FROM share_tokens
+                WHERE subscription_id = $1 AND label = $2 AND kind = 'all'
+                  AND revoked_at IS NULL
+                "#,
+                &[subscription_id, &label],
+            )
+            .await?;
+
+        Ok(row.map(Self::map_row))
+    }
+
+    /// Suspend a live token without revoking it: the link stops serving but
+    /// keeps its row, so a renewal (or an owner payment) can restore it.
+    /// Returns whether the row was still live.
+    pub async fn suspend(
+        &self,
+        token: &str,
+        now: &chrono::DateTime<chrono::Utc>,
+        reason: &str,
+    ) -> Result<bool> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let affected = client
+            .execute(
+                "UPDATE share_tokens
+                 SET suspended_at = $2, suspend_reason = $3
+                 WHERE token = $1 AND revoked_at IS NULL AND suspended_at IS NULL",
+                &[&token, now, &reason],
+            )
+            .await?;
+
+        Ok(affected > 0)
+    }
+
+    /// Clear the suspension of every live token of a subscription (the owner
+    /// renewed or paid). Tokens that expired on their own limits stay
+    /// suspended — only the payment-driven suspension clears wholesale.
+    pub async fn restore_for_subscription(&self, subscription_id: &uuid::Uuid) -> Result<u64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let affected = client
+            .execute(
+                "UPDATE share_tokens
+                 SET suspended_at = NULL, suspend_reason = NULL
+                 WHERE subscription_id = $1
+                   AND revoked_at IS NULL
+                   AND suspended_at IS NOT NULL
+                   AND suspend_reason = 'owner_unpaid'",
+                &[subscription_id],
+            )
+            .await?;
+
+        Ok(affected)
+    }
+
+    /// All live tokens of a subscription, any kind — the enforcement tick
+    /// walks these to suspend/restore.
+    pub async fn list_live(&self, subscription_id: &uuid::Uuid) -> Result<Vec<ShareTokenRow>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT token, subscription_id, connection_id, node_id,
+                       source_connection_id, label, kind, created_at, last_used_at, revoked_at,
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                FROM share_tokens
+                WHERE subscription_id = $1 AND revoked_at IS NULL
+                "#,
+                &[subscription_id],
+            )
+            .await?;
+
+        Ok(rows.into_iter().map(Self::map_row).collect())
+    }
+
+    /// Every live token that carries a limit (kind = 'all'): the enforcement
+    /// tick's walk set.
+    pub async fn list_limited(&self) -> Result<Vec<ShareTokenRow>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let rows = client
+            .query(
+                r#"
+                SELECT token, subscription_id, connection_id, node_id,
+                       source_connection_id, label, kind, created_at, last_used_at, revoked_at,
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                FROM share_tokens
+                WHERE kind = 'all' AND revoked_at IS NULL
+                "#,
+                &[],
+            )
+            .await?;
+
+        Ok(rows.into_iter().map(Self::map_row).collect())
     }
 
     /// Active (non-revoked) token count of a subscription — the mint limit.
@@ -208,8 +358,9 @@ impl PgShare {
             .execute(
                 r#"
                 INSERT INTO share_tokens
-                (token, subscription_id, connection_id, node_id, source_connection_id, label, kind)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                (token, subscription_id, connection_id, node_id, source_connection_id, label, kind,
+                 expires_at, traffic_limit, max_devices)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 ON CONFLICT DO NOTHING
                 "#,
                 &[
@@ -220,6 +371,9 @@ impl PgShare {
                     &row.source_connection_id,
                     &row.label,
                     &row.kind,
+                    &row.expires_at,
+                    &row.traffic_limit,
+                    &row.max_devices,
                 ],
             )
             .await?;
@@ -235,7 +389,8 @@ impl PgShare {
             .query_opt(
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
-                       source_connection_id, label, kind, created_at, last_used_at, revoked_at
+                       source_connection_id, label, kind, created_at, last_used_at, revoked_at,
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
                 FROM share_tokens
                 WHERE token = $1
                 "#,
@@ -254,7 +409,8 @@ impl PgShare {
             .query(
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
-                       source_connection_id, label, kind, created_at, last_used_at, revoked_at
+                       source_connection_id, label, kind, created_at, last_used_at, revoked_at,
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
                 FROM share_tokens
                 WHERE subscription_id = $1 AND revoked_at IS NULL
                 ORDER BY created_at

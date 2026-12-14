@@ -255,6 +255,10 @@ pub struct EnvTrafficInfo {
     pub daily_uplink: i64,
     pub monthly_downlink: i64,
     pub monthly_uplink: i64,
+    /// Last bucket that carried bytes on this env. `None` when nothing was ever
+    /// counted (a shard attached but never used, or a v1-only env).
+    #[serde(default)]
+    pub last_active: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

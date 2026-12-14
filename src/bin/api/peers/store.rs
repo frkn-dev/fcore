@@ -463,7 +463,10 @@ impl PeersState {
         if let Some(pool) = pool {
             if let Some(blocks) = self.pool_networks.get(&(env.clone(), pool.to_string())) {
                 if !blocks.is_empty() {
-                    return blocks.iter().filter_map(|block| block.parse().ok()).collect();
+                    return blocks
+                        .iter()
+                        .filter_map(|block| block.parse().ok())
+                        .collect();
                 }
             }
         }
@@ -1037,14 +1040,26 @@ mod per_pool_cap_tests {
         assert_ne!(eu.map(|p| p.id), ru.map(|p| p.id));
 
         // Another pool of the same env is still empty, and another env too.
-        assert!(state.peers.live_by_key_in(&Env::Ru, Some("us"), "DEVKEY").is_none());
-        assert!(state.peers.live_by_key_in(&Env::Dev, Some("eu"), "DEVKEY").is_none());
+        assert!(state
+            .peers
+            .live_by_key_in(&Env::Ru, Some("us"), "DEVKEY")
+            .is_none());
+        assert!(state
+            .peers
+            .live_by_key_in(&Env::Dev, Some("eu"), "DEVKEY")
+            .is_none());
 
         // Revoking one pool leaves the other, and frees the key for that pool.
         let eu_id = eu.unwrap().id;
         let mut state = state;
         state.peers.remove_live(eu_id);
-        assert!(state.peers.live_by_key_in(&Env::Ru, Some("eu"), "DEVKEY").is_none());
-        assert!(state.peers.live_by_key_in(&Env::Ru, Some("ru"), "DEVKEY").is_some());
+        assert!(state
+            .peers
+            .live_by_key_in(&Env::Ru, Some("eu"), "DEVKEY")
+            .is_none());
+        assert!(state
+            .peers
+            .live_by_key_in(&Env::Ru, Some("ru"), "DEVKEY")
+            .is_some());
     }
 }

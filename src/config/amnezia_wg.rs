@@ -1,7 +1,7 @@
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::net::Ipv4Addr;
 
-use crate::{error::Error, WgKeys};
+use crate::{config::inbound::DEFAULT_TUNNEL_DNS, error::Error, WgKeys};
 
 use crate::memory::connection::wireguard::IpAddrMask;
 
@@ -606,7 +606,18 @@ impl TryFrom<AmneziaWgServerConfig> for AmneziaWgSettings {
             .parse::<IpAddrMask>()
             .map_err(|_| Error::Custom("Invalid AWG address".into()))?;
 
-        let dns = cfg.dns.unwrap_or_default().into_iter().collect();
+        // A peer-plane config file without `DNS =` used to register an empty
+        // resolver list, which then differed from pool peers that declare one
+        // and degraded the node on every restart. Default it here so the
+        // inbound always carries the same resolvers the client config ships.
+        let mut dns = cfg.dns.unwrap_or_default();
+        if dns.is_empty() {
+            dns = DEFAULT_TUNNEL_DNS
+                .split(',')
+                .filter_map(|v| v.trim().parse::<Ipv4Addr>().ok())
+                .collect();
+        }
+        let dns = dns.into_iter().collect();
 
         let keys = WgKeys {
             privkey: cfg.private_key,
@@ -925,5 +936,31 @@ mod tests {
         std::fs::remove_file(&path).ok();
         let err = result.err().expect("lo > hi range must fail");
         assert!(err.to_string().contains("u16 range"), "err: {err}");
+    }
+
+    /// A config file without `DNS =` must still produce the default resolver
+    /// pair: an empty list registered the node with `dns: []` and pool
+    /// comparison marked it degraded on every fnode restart.
+    #[test]
+    fn from_file_without_dns_defaults_to_tunnel_dns() {
+        let path = std::env::temp_dir().join("fcore-awg-dns-default-test.conf");
+        std::fs::write(
+            &path,
+            "[Interface]\n\
+             PrivateKey = priv\n\
+             Address = 10.88.0.1/16\n\
+             ListenPort = 443\n",
+        )
+        .unwrap();
+
+        let cfg = AmneziaWgServerConfig::from_file(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let settings = AmneziaWgSettings::try_from(cfg).unwrap();
+        let expected: Vec<std::net::Ipv4Addr> = DEFAULT_TUNNEL_DNS
+            .split(',')
+            .map(|v| v.trim().parse().unwrap())
+            .collect();
+        assert_eq!(settings.interface.dns, expected);
     }
 }

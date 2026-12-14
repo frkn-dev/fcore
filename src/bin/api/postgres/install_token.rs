@@ -126,8 +126,7 @@ impl PgInstallToken {
             )
             .await?;
 
-        Ok(row
-            .and_then(|row| row.get::<_, String>(0).parse::<Env>().ok()))
+        Ok(row.and_then(|row| row.get::<_, String>(0).parse::<Env>().ok()))
     }
 
     pub async fn create(

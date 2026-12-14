@@ -38,11 +38,20 @@ pub struct PoolTarget {
 pub enum Decision {
     /// The same key is already live in this pool (and this subscription):
     /// return it instead of re-creating it.
-    Existing { target: PoolTarget, peer: crate::postgres::peers::PeerRow },
-    Create { target: PoolTarget, address: Ipv4Addr },
+    Existing {
+        target: PoolTarget,
+        peer: crate::postgres::peers::PeerRow,
+    },
+    Create {
+        target: PoolTarget,
+        address: Ipv4Addr,
+    },
     /// The pool is not provisioned; `reason` is a stable refusal code the
     /// client already knows from `POST /v1/peers`.
-    Skip { card_id: String, reason: &'static str },
+    Skip {
+        card_id: String,
+        reason: &'static str,
+    },
 }
 
 /// Everything the plan validates against, gathered once by the handler.
@@ -168,7 +177,11 @@ pub fn plan(
         // 10.88.16.2, which is ru's block), and HashMap order made it random.
         let pool_blocks = batch.state.block_masks_for(env, Some(target.pool.as_str()));
         let env_blocks: &[IpAddrMask] = batch.blocks.get(env).map(Vec::as_slice).unwrap_or(&[]);
-        let blocks: &[IpAddrMask] = if pool_blocks.is_empty() { env_blocks } else { &pool_blocks };
+        let blocks: &[IpAddrMask] = if pool_blocks.is_empty() {
+            env_blocks
+        } else {
+            &pool_blocks
+        };
         if blocks.is_empty() {
             out.push(Decision::Skip {
                 card_id: target.card_id.clone(),
@@ -216,8 +229,8 @@ mod tests {
 
     use fcore::Tag;
 
-    use crate::postgres::peers::{DeviceRow, PeerRow};
     use crate::peers::store::PeersState;
+    use crate::postgres::peers::{DeviceRow, PeerRow};
 
     const KEY: &str = "DEVKEY";
 
@@ -298,7 +311,12 @@ mod tests {
 
     /// Executes a `Create` the way the handler does, so the next plan sees the
     /// same state the database would have.
-    fn insert_creates(state: &mut PeersState, sub: Uuid, dev: Uuid, decisions: &[Decision]) -> Vec<PeerRow> {
+    fn insert_creates(
+        state: &mut PeersState,
+        sub: Uuid,
+        dev: Uuid,
+        decisions: &[Decision],
+    ) -> Vec<PeerRow> {
         let mut rows = Vec::new();
         for decision in decisions {
             if let Decision::Create { target, address } = decision {
@@ -432,9 +450,7 @@ mod tests {
             &[target("eu"), target("ru")],
             &[],
         );
-        assert!(second
-            .iter()
-            .all(|d| !matches!(d, Decision::Create { .. })));
+        assert!(second.iter().all(|d| !matches!(d, Decision::Create { .. })));
 
         let mut existing: Vec<(String, Uuid)> = second
             .iter()
@@ -448,7 +464,9 @@ mod tests {
             .iter()
             .filter_map(|d| match d {
                 Decision::Create { target, .. } => {
-                    let row = rows.iter().find(|r| r.pool.as_deref() == Some(target.pool.as_str()))?;
+                    let row = rows
+                        .iter()
+                        .find(|r| r.pool.as_deref() == Some(target.pool.as_str()))?;
                     Some((target.pool.clone(), row.id))
                 }
                 _ => None,

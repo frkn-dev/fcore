@@ -61,6 +61,9 @@ pub trait Tasks {
     /// End grants whose term is over or whose traffic limit is reached, taking
     /// their peers and v1 connections down with them.
     async fn expire_grants(&self, interval_sec: u64);
+    /// Share links: suspend kind=all tokens whose term is over, whose traffic
+    /// ran out, or whose owner went unpaid; restore when the owner pays.
+    async fn enforce_share_links(&self, interval_sec: u64);
     /// Delete installations that are only history (no live tunnel, nothing
     /// created for `stale_device_days`), so the device cap does not fill with
     /// phones that no longer exist.
@@ -803,6 +806,81 @@ where
         }
     }
 
+    async fn enforce_share_links(&self, interval_sec: u64) {
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_sec));
+
+        loop {
+            interval.tick().await;
+            debug!("Run enforce share links task");
+
+            let now = chrono::Utc::now();
+            // (token, sub_id, reason) to suspend this tick.
+            let mut to_suspend: Vec<(String, uuid::Uuid, &'static str)> = Vec::new();
+            // Subscriptions whose kind=all links need a suspend/restore pass.
+            let mut to_restore: Vec<uuid::Uuid> = Vec::new();
+
+            let limited = match self.sync.db.share().list_limited().await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    error!("share tick: cannot list limited tokens: {}", e);
+                    continue;
+                }
+            };
+
+            for row in limited {
+                let sub_id = row.subscription_id;
+                let owner_active = {
+                    let mem = self.sync.memory.read().await;
+                    mem.subscriptions
+                        .find_by_id(&sub_id)
+                        .is_some_and(|sub| sub.is_active() && !sub.is_deleted())
+                };
+                if !owner_active {
+                    to_suspend.push((row.token.clone(), sub_id, "owner_unpaid"));
+                    continue;
+                }
+                if crate::http::handlers::share::share_all_expired(&row, now) {
+                    to_suspend.push((row.token.clone(), sub_id, "link_expired"));
+                    continue;
+                }
+                // Traffic: the recipient's peers carry it. Sum the whole
+                // subscription's peer traffic from the link's creation — the
+                // simplest correct read; the owner's own peers inflate it,
+                // but a shared link's limit is a cap on the shared volume.
+                if let Some(limit) = row.traffic_limit {
+                    match self.sync.db.traffic().total_for_subscription(sub_id).await {
+                        Ok((up, down)) if up + down >= limit => {
+                            to_suspend.push((row.token.clone(), sub_id, "traffic_exhausted"));
+                        }
+                        Ok(_) => {}
+                        Err(e) => error!("share tick: traffic read failed for {}: {}", sub_id, e),
+                    }
+                }
+                if row.suspended_at.is_some() {
+                    to_restore.push(sub_id);
+                }
+            }
+
+            for (token, sub_id, reason) in to_suspend {
+                match self.sync.db.share().suspend(&token, &now, reason).await {
+                    Ok(true) => info!("share tick: suspended {} of {} ({})", token, sub_id, reason),
+                    Ok(false) => {}
+                    Err(e) => error!("share tick: suspend {} failed: {}", token, e),
+                }
+            }
+
+            // Payment revival: a renewed owner re-opens every whole-subscription
+            // link suspended for non-payment. Per-link limits stay enforced.
+            for sub_id in to_restore {
+                match self.sync.db.share().restore_for_subscription(&sub_id).await {
+                    Ok(n) if n > 0 => info!("share tick: restored {} link(s) of {}", n, sub_id),
+                    Ok(_) => {}
+                    Err(e) => error!("share tick: restore {} failed: {}", sub_id, e),
+                }
+            }
+        }
+    }
+
     async fn deliver_support_messages(&self, interval_sec: u64) {
         let cfg = self.settings.alerts.clone();
         if !cfg.can_deliver() {
@@ -835,8 +913,9 @@ where
 
             for msg in pending {
                 let text = format!(
-                    "✉️ Поддержка из приложения\n\n{}\n\n— подписка: {}\n— support tag: {}\n— приложение: {} / {}\n— язык: {}\n— отчёт приложен: {}\n— id: {}",
+                    "✉️ Поддержка из приложения\n\n{}\n\n— контакт: {}\n— подписка: {}\n— support tag: {}\n— приложение: {} / {}\n— язык: {}\n— отчёт приложен: {}\n— id: {}",
                     msg.message,
+                    msg.contact.as_deref().unwrap_or("нет (старая сборка)"),
                     msg.subscription_id
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "—".to_string()),
@@ -849,7 +928,10 @@ where
                 );
                 let subject = format!(
                     "[FRKN] поддержка: {}",
-                    msg.support_tag.as_deref().unwrap_or("сообщение")
+                    msg.contact
+                        .as_deref()
+                        .or(msg.support_tag.as_deref())
+                        .unwrap_or("сообщение")
                 );
 
                 let delivered =

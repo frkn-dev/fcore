@@ -70,6 +70,11 @@ pub struct FeedbackBody {
     #[serde(default)]
     pub feedback_id: Option<String>,
     pub message: String,
+    /// Обратный контакт (email или @telegram). Обязателен с 4.8.14.220+:
+    /// без него сообщение в канале поддержки анонимно и ответить некуда.
+    /// `Option` — чтобы старые сборки продолжали приниматься.
+    #[serde(default)]
+    pub contact: Option<String>,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -623,7 +628,11 @@ fn parse_rich_report(
         app_version: app_version.clone(),
         platform: platform.clone(),
         os: os.clone(),
-        app: rich.get("app").or_else(|| body.get("app")).cloned().unwrap_or(Value::Null),
+        app: rich
+            .get("app")
+            .or_else(|| body.get("app"))
+            .cloned()
+            .unwrap_or(Value::Null),
         config: rich.get("config").cloned().unwrap_or(Value::Null),
         mtu: rich.get("mtu").cloned().unwrap_or(Value::Null),
         tunnel: rich.get("tunnel").cloned().unwrap_or(Value::Null),
@@ -676,7 +685,11 @@ fn parse_rich_report(
             target_country: None,
             error: Value::Null,
             note: None,
-            app: rich.get("app").or_else(|| body.get("app")).cloned().unwrap_or(Value::Null),
+            app: rich
+                .get("app")
+                .or_else(|| body.get("app"))
+                .cloned()
+                .unwrap_or(Value::Null),
             device: rich.get("device").cloned().unwrap_or(Value::Null),
             network: rich.get("network").cloned().unwrap_or(Value::Null),
             probe,
@@ -894,10 +907,7 @@ fn reject_report(status: u16, reason: &str, body: &Value) -> warp::reply::Respon
 /// строка наблюдения (host + protocol) — то есть «с отчётом» на карточке
 /// поддержки, за которым ничего нет.
 fn looks_like_rich_report(body: &Value) -> bool {
-    let rich = body
-        .get("report")
-        .filter(|v| v.is_object())
-        .unwrap_or(body);
+    let rich = body.get("report").filter(|v| v.is_object()).unwrap_or(body);
     ["attempts", "targets", "mode", "tunnel", "mtu", "config"]
         .iter()
         .any(|key| rich.get(*key).map(|v| !v.is_null()).unwrap_or(false))
@@ -949,7 +959,8 @@ where
     // отчёт, `scan` — срез «Check all servers». Идём прежними путями, чтобы
     // поведение старых клиентов не менялось ни на байт. `report_id` есть в
     // обоих семействах, поэтому различать по нему нельзя.
-    if body.get("report").map(|v| v.is_object()).unwrap_or(false) && !looks_like_rich_report(&body) {
+    if body.get("report").map(|v| v.is_object()).unwrap_or(false) && !looks_like_rich_report(&body)
+    {
         let envelope: BlockReportEnvelope = match serde_json::from_value(body.clone()) {
             Ok(v) => v,
             Err(e) => return Ok(reject_report(400, &format!("invalid_report: {e}"), &body)),
@@ -1103,6 +1114,11 @@ async fn store_feedback<N, C, S>(
         subscription_id: sub_id,
         support_tag: opt_trimmed(&req.report.support_tag, 64),
         message: text,
+        contact: feedback
+            .contact
+            .as_deref()
+            .map(|c| c.trim().chars().take(200).collect::<String>())
+            .filter(|c| !c.is_empty()),
         lang: opt_trimmed(&feedback.lang, 8),
         attach_report: feedback.attach_report,
         app_version: Some(app_version),
@@ -1737,7 +1753,12 @@ where
     match memory
         .db
         .report()
-        .list_support_messages(subscription, query.undelivered.unwrap_or(false), before, limit)
+        .list_support_messages(
+            subscription,
+            query.undelivered.unwrap_or(false),
+            before,
+            limit,
+        )
         .await
     {
         Ok(rows) => {
@@ -2084,6 +2105,7 @@ mod tests {
             "feedback": {
                 "feedback_id": "22222222-3333-4444-5555-666666666666",
                 "message": "  не подключается на LTE  ",
+                "contact": "user@example.com",
                 "lang": "ru",
                 "attach_report": true
             }
@@ -2092,10 +2114,29 @@ mod tests {
         let parsed: BlockReportEnvelope =
             serde_json::from_value(body).expect("a report with feedback must parse");
         let feedback = parsed.feedback.expect("feedback must survive serde");
-        assert_eq!(feedback.feedback_id.as_deref(), Some("22222222-3333-4444-5555-666666666666"));
+        assert_eq!(
+            feedback.feedback_id.as_deref(),
+            Some("22222222-3333-4444-5555-666666666666")
+        );
         assert_eq!(feedback.message.trim(), "не подключается на LTE");
+        assert_eq!(feedback.contact.as_deref(), Some("user@example.com"));
         assert_eq!(feedback.lang.as_deref(), Some("ru"));
         assert!(feedback.attach_report);
+    }
+
+    /// Контакт обязателен для нового клиента, но старые сборки его не шлют:
+    /// блок `feedback` без `contact` обязан разбираться (иначе выпадет в 400).
+    #[test]
+    fn feedback_contact_is_optional_on_the_wire() {
+        let body = serde_json::json!({
+            "auth_data": {"id": "f76c2814-f9ed-4a40-a231-d34ec51f7584"},
+            "report_id": "11111111-2222-3333-4444-555555555555",
+            "report": {"target": {"host": "1.2.3.4", "port": 443, "protocol": "awg"}},
+            "feedback": {"message": "старая сборка, без контакта"}
+        });
+        let parsed: BlockReportEnvelope = serde_json::from_value(body).unwrap();
+        let feedback = parsed.feedback.expect("feedback must survive");
+        assert!(feedback.contact.is_none());
     }
 
     /// Старый клиент поля не шлёт — это валидный отчёт, а не ошибка разбора.
@@ -2121,7 +2162,10 @@ mod tests {
             "report": {"target": {"host": "1.2.3.4", "port": 443, "protocol": "awg"},
                        "session": {"connected": true}}
         });
-        assert!(!looks_like_rich_report(&legacy), "legacy report must keep its branch");
+        assert!(
+            !looks_like_rich_report(&legacy),
+            "legacy report must keep its branch"
+        );
 
         for marker in ["attempts", "targets", "mode", "tunnel", "mtu", "config"] {
             let rich = serde_json::json!({
@@ -2131,7 +2175,10 @@ mod tests {
                            marker: if marker == "mode" { serde_json::json!("tunnel") }
                                    else { serde_json::json!([{"x": 1}]) }}
             });
-            assert!(looks_like_rich_report(&rich), "marker {marker} must select the rich branch");
+            assert!(
+                looks_like_rich_report(&rich),
+                "marker {marker} must select the rich branch"
+            );
         }
 
         // The first generation of the rich format had no wrapper object.
@@ -2158,28 +2205,40 @@ mod tests {
             "report": {"app": {"version": "4.8.14.162"}, "mtu": {"override": 0},
                        "network": {"dns": "1.1.1.1"}}
         });
-        assert!(parse_rich_report(&nested, Some(sub), ip).is_ok(), "nested no-tunnel report");
+        assert!(
+            parse_rich_report(&nested, Some(sub), ip).is_ok(),
+            "nested no-tunnel report"
+        );
 
         let nested_targets = serde_json::json!({
             "auth_data": {"id": sub.to_string()},
             "report_id": rid,
             "report": {"targets": [{"host": "1.2.3.4", "port": 443, "protocol": "awg"}]}
         });
-        assert!(parse_rich_report(&nested_targets, Some(sub), ip).is_ok(), "nested targets");
+        assert!(
+            parse_rich_report(&nested_targets, Some(sub), ip).is_ok(),
+            "nested targets"
+        );
 
         let flat = serde_json::json!({
             "auth_data": {"id": sub.to_string()},
             "report_id": rid,
             "targets": [{"host": "1.2.3.4", "port": 443, "protocol": "awg"}]
         });
-        assert!(parse_rich_report(&flat, Some(sub), ip).is_ok(), "legacy flat report");
+        assert!(
+            parse_rich_report(&flat, Some(sub), ip).is_ok(),
+            "legacy flat report"
+        );
 
         let empty = serde_json::json!({
             "auth_data": {"id": sub.to_string()},
             "report_id": rid,
             "report": {}
         });
-        assert_eq!(parse_rich_report(&empty, Some(sub), ip).err().as_deref(), Some("empty_report"));
+        assert_eq!(
+            parse_rich_report(&empty, Some(sub), ip).err().as_deref(),
+            Some("empty_report")
+        );
     }
 
     use super::*;

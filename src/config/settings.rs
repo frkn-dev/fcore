@@ -63,9 +63,7 @@ pub struct NodeConfig {
     /// DEPRECATED — use `[[node.endpoints]]`.
     /// TODO(remove-legacy-endpoints): delete once no node reports
     /// `endpoints_legacy: true` and no old api build needs the key.
-    #[deprecated(
-        note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy"
-    )]
+    #[deprecated(note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy")]
     pub node_ips: Option<Vec<Ipv4Addr>>,
     /// Optional pool/group name (config.toml `[node] pool`). Clients group
     /// identically-named nodes and may localize the title via
@@ -82,9 +80,7 @@ pub struct NodeConfig {
     pub pool_country_name: Option<String>,
     /// DEPRECATED — use `[[node.endpoints]]` (`weight` of each entry).
     /// TODO(remove-legacy-endpoints): delete together with `node_ips`.
-    #[deprecated(
-        note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy"
-    )]
+    #[deprecated(note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy")]
     pub node_weights: Option<BTreeMap<String, i32>>,
     /// Base URL of the node's own speed-test endpoint (`[node] bench_url`,
     /// e.g. `https://ncr-nl-ams-bench-01.bench.beacon.frkn.org:19443`).
@@ -119,9 +115,7 @@ pub struct NodeConfigRaw {
     /// TODO(remove-legacy-endpoints): delete once no node reports
     /// `endpoints_legacy: true`. Kept parsed so old configs keep working.
     #[serde(default)]
-    #[deprecated(
-        note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy"
-    )]
+    #[deprecated(note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy")]
     pub node_ips: Option<Vec<Ipv4Addr>>,
     /// Optional pool/group name; a blank value is treated as absent.
     #[serde(default)]
@@ -142,9 +136,7 @@ pub struct NodeConfigRaw {
     /// DEPRECATED — use `[[node.endpoints]]` (`weight` of each entry).
     /// TODO(remove-legacy-endpoints): delete together with `node_ips`.
     #[serde(default)]
-    #[deprecated(
-        note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy"
-    )]
+    #[deprecated(note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy")]
     pub node_weights: Option<BTreeMap<String, i32>>,
     /// Base URL of the node's own bench (`[node] bench_url`): where this node
     /// serves its speed-test files. Absent or blank = the node has no bench.
@@ -309,8 +301,8 @@ fn normalize_pool(pool: Option<String>) -> Option<String> {
 /// takes ISO codes, and a typo must not reach the card.
 pub fn normalize_pool_country(code: Option<String>) -> Option<String> {
     let code = code?.trim().to_uppercase();
-    let usable = (2..=3).contains(&code.chars().count())
-        && code.chars().all(|c| c.is_ascii_alphabetic());
+    let usable =
+        (2..=3).contains(&code.chars().count()) && code.chars().all(|c| c.is_ascii_alphabetic());
     usable.then_some(code)
 }
 
@@ -723,7 +715,10 @@ node_ips = [
         // legacy keys: same addresses, default weight, no port override.
         let endpoints = config.endpoints.expect("endpoints are always populated");
         assert_eq!(endpoints.len(), 4);
-        assert_eq!(endpoints[1].ip, "62.60.248.235".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(
+            endpoints[1].ip,
+            "62.60.248.235".parse::<Ipv4Addr>().unwrap()
+        );
         assert_eq!(endpoints[1].port, None);
         assert_eq!(endpoints[1].weight, DEFAULT_NODE_WEIGHT);
     }
@@ -796,8 +791,17 @@ ip = "82.148.231.162"
         assert_eq!(endpoints[0].label.as_deref(), Some("nl-01"));
         assert_eq!(endpoints[1].weight, DEFAULT_NODE_WEIGHT);
         // Mirror derived from the WINNING source, not from the stale keys.
-        assert_eq!(config.node_weights.as_ref().and_then(|w| w.get("82.148.231.161")), Some(&200));
-        assert!(!config.endpoints_legacy, "a node on [[node.endpoints]] is migrated");
+        assert_eq!(
+            config
+                .node_weights
+                .as_ref()
+                .and_then(|w| w.get("82.148.231.161")),
+            Some(&200)
+        );
+        assert!(
+            !config.endpoints_legacy,
+            "a node on [[node.endpoints]] is migrated"
+        );
     }
 
     #[test]
@@ -877,7 +881,10 @@ ip = "10.0.0.1"
 weight = 0
 "#,
         );
-        assert_eq!(config.expect("valid config").endpoints.unwrap()[0].weight, DEFAULT_NODE_WEIGHT);
+        assert_eq!(
+            config.expect("valid config").endpoints.unwrap()[0].weight,
+            DEFAULT_NODE_WEIGHT
+        );
 
         let config = parse_node(
             r#"
@@ -897,7 +904,10 @@ ip = "10.0.0.2"
 "#,
         );
         let err = config.expect_err("wrong primary must be rejected");
-        assert!(format!("{err}").contains("must equal the node address"), "{err}");
+        assert!(
+            format!("{err}").contains("must equal the node address"),
+            "{err}"
+        );
     }
 
     /// A single-address node with neither shape still gets one endpoint and is

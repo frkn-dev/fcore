@@ -214,4 +214,3 @@ mod snapshot_cfg_tests {
         assert!(c.is_divergent(45, 20));
     }
 }
-

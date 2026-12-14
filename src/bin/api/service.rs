@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use fcore::{
-    Connection, ConnectionApiOperations, ConnectionBaseOperations, Connections,
-    MetricStorage, NodeStorageOperations, Subscription, SubscriptionOperations, Subscriptions,
+    Connection, ConnectionApiOperations, ConnectionBaseOperations, Connections, MetricStorage,
+    NodeStorageOperations, Subscription, SubscriptionOperations, Subscriptions,
 };
 
 use super::{config::ServiceSettings, sync::MemSync};

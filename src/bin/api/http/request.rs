@@ -203,9 +203,7 @@ pub struct NodeRequest {
     /// primary and must equal `address`; absent = single-address node
     /// (old node binaries simply omit the field).
     #[serde(default)]
-    #[deprecated(
-        note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy"
-    )]
+    #[deprecated(note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy")]
     pub node_ips: Option<Vec<Ipv4Addr>>,
     /// Optional pool/group name (config.toml `[node] pool`). Old node
     /// binaries omit it, so old clients keep the previous behavior.
@@ -218,9 +216,7 @@ pub struct NodeRequest {
     /// DEPRECATED — use `[[node.endpoints]]`.
     /// TODO(remove-legacy-endpoints): delete once every node sends `endpoints`.
     #[serde(default)]
-    #[deprecated(
-        note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy"
-    )]
+    #[deprecated(note = "use [[node.endpoints]]; remove once no node reports endpoints_legacy")]
     pub node_weights: BTreeMap<String, i32>,
     /// Optional per-language translations of `pool` (en/ru/uk/...); `ua` is
     /// accepted as an alias of `uk`.
@@ -989,7 +985,10 @@ mod tests {
         .unwrap();
         assert!(req.validate().is_ok());
         let node = req.as_node();
-        assert!(node.endpoints_legacy, "legacy keys -> migration still pending");
+        assert!(
+            node.endpoints_legacy,
+            "legacy keys -> migration still pending"
+        );
         assert_eq!(node.endpoints.len(), 2);
         assert_eq!(node.endpoints[0].port, None);
         assert_eq!(node.endpoints[0].weight, DEFAULT_NODE_WEIGHT);
@@ -1038,7 +1037,10 @@ mod tests {
         ))
         .unwrap();
         let err = req.validate().expect_err("primary must equal address");
-        assert!(format!("{err}").contains("must equal the node address"), "{err}");
+        assert!(
+            format!("{err}").contains("must equal the node address"),
+            "{err}"
+        );
     }
 
     // A node without the field (old build, no bench) parses and stays absent,

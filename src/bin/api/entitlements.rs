@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use fcore::{Env, PlanKind, Product, Tag};
 
@@ -47,6 +48,11 @@ pub struct ConnResolver {
     pub lite_enabled_conns: Option<HashMap<Env, Vec<Tag>>>,
     /// env → protocols for the envs added by the products.
     pub env_proto_templates: HashMap<Env, Vec<Tag>>,
+    /// Shards every classic purchase also gets, on top of the shard its plan
+    /// assigns (`bs0001` today). Their protocols come from
+    /// `env_proto_templates`; the empty template is refused by the config
+    /// validation, so a missing entry here is a no-op, not a half-grant.
+    pub included_envs: Vec<Env>,
 }
 
 impl ConnResolver {
@@ -104,6 +110,45 @@ impl ConnResolver {
     ) -> Result<Option<HashMap<Env, Vec<Tag>>>, MissingTemplate> {
         self.resolve(sub.plan_kind(), sub.product())
     }
+
+    /// The extra grants a classic purchase carries: `(env, protos)` for every
+    /// env in [`ConnResolver::included_envs`], restricted to the protocols the
+    /// env's live nodes announce.
+    ///
+    /// Empty for anything that is not the classic offer: a `lite` traffic pack
+    /// and a single-env product buy one thing, and adding a shard to it would
+    /// give away a product that is not theirs. `announced` is the api's live
+    /// view (`announced_inbounds`), so an env whose nodes are all down grants
+    /// nothing instead of promising a card nobody serves.
+    pub fn included_grants(
+        &self,
+        plan_kind: PlanKind,
+        product: Product,
+        announced: &HashMap<String, HashSet<Tag>>,
+    ) -> Vec<(Env, Vec<Tag>)> {
+        if plan_kind != PlanKind::Standard || !product.includes_standard() {
+            return Vec::new();
+        }
+
+        self.included_envs
+            .iter()
+            .filter_map(|env| {
+                let served = announced.get(&env.to_string())?;
+                let mut tags: Vec<Tag> = self
+                    .env_proto_templates
+                    .get(env)?
+                    .iter()
+                    .copied()
+                    .filter(|tag| served.contains(tag))
+                    .collect();
+                tags.dedup();
+                if tags.is_empty() {
+                    return None;
+                }
+                Some((env.clone(), tags))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +176,7 @@ mod tests {
             enabled_conns: Some(classic()),
             lite_enabled_conns: Some(lite),
             env_proto_templates: templates,
+            included_envs: Vec::new(),
         }
     }
 
@@ -317,6 +363,7 @@ mod tests {
             enabled_conns: Some(classic()),
             lite_enabled_conns: None,
             env_proto_templates: HashMap::new(),
+            included_envs: Vec::new(),
         };
 
         assert_eq!(
@@ -361,5 +408,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(resolved[&Env::Gaming], vec![Tag::AmneziaWg]);
+    }
+
+    fn included_resolver() -> ConnResolver {
+        let mut resolver = resolver();
+        let slon: Env = "bs0001".parse().unwrap();
+        resolver
+            .env_proto_templates
+            .insert(slon.clone(), vec![Tag::VlessXhttpCdn]);
+        resolver.included_envs = vec![slon];
+        resolver
+    }
+
+    fn announced(env: &str, tags: &[Tag]) -> HashMap<String, HashSet<Tag>> {
+        let mut map = HashMap::new();
+        map.insert(env.to_string(), tags.iter().copied().collect());
+        map
+    }
+
+    /// The included shard rides along with the classic offer only: a standard
+    /// purchase gets it, a traffic pack and a single-env product do not.
+    #[test]
+    fn included_shard_comes_with_the_classic_offer_only() {
+        let resolver = included_resolver();
+        let live = announced("bs0001", &[Tag::VlessXhttpCdn]);
+
+        let grants = resolver.included_grants(PlanKind::Standard, Product::Standard, &live);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].0.to_string(), "bs0001");
+        assert_eq!(grants[0].1, vec![Tag::VlessXhttpCdn]);
+
+        assert!(resolver
+            .included_grants(PlanKind::Lite, Product::Standard, &live)
+            .is_empty());
+        assert!(resolver
+            .included_grants(PlanKind::Standard, Product::Gaming, &live)
+            .is_empty());
+        assert!(resolver
+            .included_grants(PlanKind::Standard, Product::BsPrem, &live)
+            .is_empty());
+        // Classic-plus-extra products still include the classic set.
+        assert_eq!(
+            resolver
+                .included_grants(PlanKind::Standard, Product::StandardGaming, &live)
+                .len(),
+            1
+        );
+    }
+
+    /// Nothing is granted for an env whose nodes announce nothing: the buyer
+    /// would otherwise see a card that cannot be dialled.
+    #[test]
+    fn included_shard_grants_nothing_when_nothing_is_announced() {
+        let resolver = included_resolver();
+        assert!(resolver
+            .included_grants(PlanKind::Standard, Product::Standard, &HashMap::new())
+            .is_empty());
+
+        // A node that serves the env but not that protocol is not enough.
+        let wrong_proto = announced("bs0001", &[Tag::AmneziaWg]);
+        assert!(resolver
+            .included_grants(PlanKind::Standard, Product::Standard, &wrong_proto)
+            .is_empty());
     }
 }

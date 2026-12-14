@@ -17,7 +17,6 @@ use super::super::{
     request::{pool_inbounds_conflict, NodeRequest},
 };
 
-
 /// Addresses of the peer-plane interfaces a node announces (`awg_peers`,
 /// `wg_peers`), as the config spells them.
 pub(crate) fn peer_interface_addresses(node: &fcore::Node) -> Vec<(Tag, String)> {
@@ -230,8 +229,7 @@ where
                             message: format!(
                                 "peer interface {} sits outside the shard blocks of {} — \
                                  the node would answer no peer the api allocates",
-                                address,
-                                node.env
+                                address, node.env
                             ),
                             response: None,
                         }),

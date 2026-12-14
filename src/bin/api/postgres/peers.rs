@@ -381,8 +381,7 @@ impl PgPeers {
             state.limits.insert(
                 row.get::<_, Uuid>("subscription_id"),
                 (
-                    row.get::<_, Option<i32>>("peers_per_device")
-                        .map(i64::from),
+                    row.get::<_, Option<i32>>("peers_per_device").map(i64::from),
                     row.get::<_, Option<i32>>("peers_per_subscription")
                         .map(i64::from),
                 ),
@@ -447,7 +446,9 @@ impl PgPeers {
                 env,
                 crate::peers::store::ShardCapacity {
                     plan: row.get("plan"),
-                    max_subscriptions: row.get::<_, Option<i32>>("max_subscriptions").map(i64::from),
+                    max_subscriptions: row
+                        .get::<_, Option<i32>>("max_subscriptions")
+                        .map(i64::from),
                     enabled: row.get("enabled"),
                     title: row.get("title"),
                     kind,
@@ -615,7 +616,8 @@ impl PgPeers {
         .await?;
 
         // Sticky first: an existing grant of this plan pins the shard.
-        let Some(env) = pick_shard(&tx, subscription_id, plan, shards, self.spreading).await? else {
+        let Some(env) = pick_shard(&tx, subscription_id, plan, shards, self.spreading).await?
+        else {
             return Ok(None);
         };
 
@@ -749,7 +751,8 @@ impl PgPeers {
             });
         }
 
-        let Some(env) = pick_shard(&tx, subscription_id, plan, shards, self.spreading).await? else {
+        let Some(env) = pick_shard(&tx, subscription_id, plan, shards, self.spreading).await?
+        else {
             // No shard can take this plan: the caller answers 503 and the money
             // is not turned into rights nobody serves.
             tx.rollback().await.ok();
@@ -1486,7 +1489,11 @@ impl PgPeers {
                 VALUES ($1, $2, $3::text::cidr)
                 ON CONFLICT DO NOTHING
                 "#,
-                &[&env.to_string(), &pool.map(|p| p.to_string()), &block.to_string()],
+                &[
+                    &env.to_string(),
+                    &pool.map(|p| p.to_string()),
+                    &block.to_string(),
+                ],
             )
             .await?;
 
@@ -2363,7 +2370,10 @@ impl PgPeers {
                    -- Same window and the same exclusions as `used_bytes_all`.
                    AND COALESCE(({pack}), 0) >= g.traffic_limit
                 "#,
-            pack = pack_used_sql("g.subscription_id", &pack_env_predicate("g.subscription_id", "t.env = g.env"))
+            pack = pack_used_sql(
+                "g.subscription_id",
+                &pack_env_predicate("g.subscription_id", "t.env = g.env")
+            )
         );
 
         let rows = client.query(&sql, &[]).await?;
@@ -2421,7 +2431,10 @@ impl PgPeers {
                  ORDER BY g.env
                  FOR UPDATE
                 "#,
-            pack = pack_used_sql("g.subscription_id", &pack_env_predicate("g.subscription_id", "t.env = g.env"))
+            pack = pack_used_sql(
+                "g.subscription_id",
+                &pack_env_predicate("g.subscription_id", "t.env = g.env")
+            )
         );
 
         let rows = tx.query(&sql, &[&subscription_id]).await?;
@@ -2750,7 +2763,11 @@ fn choose_shard(
     // Capacity weight of a shard: its share of the plan's declared caps. With an
     // uncapped shard in the set the weights are unknown, so every shard gets an
     // equal share rather than an invented denominator.
-    let total_limit: i64 = shards.iter().map(|(_, limit)| *limit).filter(|l| *l > 0).sum();
+    let total_limit: i64 = shards
+        .iter()
+        .map(|(_, limit)| *limit)
+        .filter(|l| *l > 0)
+        .sum();
     let capped_count = shards.iter().filter(|(_, limit)| *limit > 0).count();
     let weighted = capped_count == shards.len() && total_limit > 0;
     let share_of = |limit: i64| -> f64 {
@@ -2822,8 +2839,7 @@ fn choose_shard(
             Some((env, best_fill, best_used)) => {
                 fill < *best_fill
                     || (fill == *best_fill
-                        && (used < *best_used
-                            || (used == *best_used && candidate.as_str() < *env)))
+                        && (used < *best_used || (used == *best_used && candidate.as_str() < *env)))
             }
         };
         if better_any {
@@ -2858,8 +2874,7 @@ fn choose_shard(
             Some((env, best_fill, best_used)) => {
                 fill < *best_fill
                     || (fill == *best_fill
-                        && (used < *best_used
-                            || (used == *best_used && candidate.as_str() < *env)))
+                        && (used < *best_used || (used == *best_used && candidate.as_str() < *env)))
             }
         };
         if better {
@@ -3005,7 +3020,10 @@ mod balance_tests {
     }
 
     fn shards(pairs: &[(&str, i64)]) -> Vec<(String, i64)> {
-        pairs.iter().map(|(env, limit)| (env.to_string(), *limit)).collect()
+        pairs
+            .iter()
+            .map(|(env, limit)| (env.to_string(), *limit))
+            .collect()
     }
 
     fn counts(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
@@ -3336,7 +3354,10 @@ mod pack_used_tests {
     #[test]
     fn an_early_purchase_subtracts_almost_nothing() {
         let buckets = [(d(28), 1_000), (d(29), 100)];
-        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 10, &buckets), 1_090);
+        assert_eq!(
+            pack_used_from_buckets(false, Some(d(28)), 10, &buckets),
+            1_090
+        );
     }
 
     /// A top-up keeps the first purchase as the anchor, so earlier days stay
@@ -3353,7 +3374,10 @@ mod pack_used_tests {
     #[test]
     fn an_offset_larger_than_the_bucket_is_floored() {
         let buckets = [(d(28), 100)];
-        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 5_000, &buckets), 0);
+        assert_eq!(
+            pack_used_from_buckets(false, Some(d(28)), 5_000, &buckets),
+            0
+        );
     }
 
     /// A traffic-only subscription has always been metered: its whole history
@@ -3361,7 +3385,10 @@ mod pack_used_tests {
     #[test]
     fn a_lite_subscription_counts_its_whole_history() {
         let buckets = [(d(1), 1_000), (d(2), 2_000)];
-        assert_eq!(pack_used_from_buckets(true, Some(d(2)), 1_500, &buckets), 3_000);
+        assert_eq!(
+            pack_used_from_buckets(true, Some(d(2)), 1_500, &buckets),
+            3_000
+        );
     }
 
     /// No pack bought yet: nothing to subtract.
@@ -3381,8 +3408,14 @@ mod pack_used_tests {
     fn only_the_grants_own_env_is_counted() {
         let grant_env = [(d(28), 500)];
         let other_env = [(d(28), 9_000)];
-        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 0, &grant_env), 500);
+        assert_eq!(
+            pack_used_from_buckets(false, Some(d(28)), 0, &grant_env),
+            500
+        );
         // and the same bytes arriving from another env are simply not passed in
-        assert_eq!(pack_used_from_buckets(false, Some(d(28)), 0, &other_env), 9_000);
+        assert_eq!(
+            pack_used_from_buckets(false, Some(d(28)), 0, &other_env),
+            9_000
+        );
     }
 }

@@ -58,6 +58,20 @@ impl PgSubscription {
         Ok(row.map(Subscription::from))
     }
 
+    /// Any row, deleted or not. The in-memory map only holds live rows, so the
+    /// peers handlers use this to tell a support block ("this account exists,
+    /// it was closed on purpose") from an id that was never issued.
+    pub async fn exists_any(&self, id: &uuid::Uuid) -> Result<bool> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_opt("SELECT 1 FROM subscriptions WHERE id = $1", &[id])
+            .await?;
+
+        Ok(row.is_some())
+    }
+
     /// Migration marker of a subscription (`0030`): `(plane, v2_since)`.
     ///
     /// Read on its own instead of on the memory model: the marker is written
@@ -69,7 +83,10 @@ impl PgSubscription {
         let client = manager.get_client().await?;
 
         let row = match client
-            .query_opt("SELECT plane, v2_since FROM subscriptions WHERE id = $1", &[id])
+            .query_opt(
+                "SELECT plane, v2_since FROM subscriptions WHERE id = $1",
+                &[id],
+            )
             .await
         {
             Ok(row) => row,
