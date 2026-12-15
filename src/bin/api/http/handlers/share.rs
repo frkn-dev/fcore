@@ -1718,6 +1718,42 @@ where
         }
     };
 
+    // A kind=all token has no child connection of its own: the feed is the
+    // owner's subscription view (every env the owner can serve), formatted
+    // like the owner's own sub feed. `sub_feed_connection_visible` filters
+    // share children out below via `conn: None`.
+    if row.kind == SHARE_KIND_ALL {
+        let req = SubscriptionInfoRequest {
+            id: row.subscription_id,
+            format: query.format,
+            env: EnvFilter::All,
+            proto: TagReq::AllProtos,
+            app: query.app,
+            conn: None,
+        };
+        let resp = subscription_feed_inner(
+            req,
+            memory.clone(),
+            metrics,
+            title,
+            base_url,
+            support_contact,
+            None,
+            false,
+            Vec::new(),
+        )
+        .await?
+        .into_response();
+        let db = memory.db.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            if let Err(e) = db.share().touch_last_used(&token).await {
+                warn!("share last_used_at update failed: {}", e);
+            }
+        });
+        return Ok(Box::new(resp));
+    }
+
     // The child's proto decides the feed's proto selector (the client cannot
     // pick one); a missing/deleted child 404s like a conn-scope miss.
     let (child, proto) = {

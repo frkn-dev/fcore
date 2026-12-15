@@ -26,6 +26,15 @@ pub enum Env {
     /// `as_str` re-applies the `custom` prefix that `FromStr` strips.
     #[serde(untagged)]
     Custom(String),
+    /// A rented premium slot. Both spellings in the DB — the legacy
+    /// `custompremium-<slot>` grant rows and the bare `premium-<slot>` /
+    /// `premiumNNNN` node rows — parse into this one variant, so the slot's
+    /// grant and its nodes share a single cache key. Previously the grant
+    /// parsed as `Custom` while its node parsed as `Named`, the two never
+    /// met in the nodes map, and the cabinet showed the slot as
+    /// "provisioning" (`nodes: []`) while peers found no cards for it.
+    #[serde(untagged)]
+    Premium(String),
 }
 
 impl Env {
@@ -41,6 +50,10 @@ impl Env {
             Env::Production => b"production".to_vec(),
             Env::Named(name) => name.clone().into_bytes(),
             Env::Custom(id) => format!("custom{}", id).into_bytes(),
+            // The wire/DB spelling of a slot is `premium-…` / `premiumNNNN`
+            // with no prefix; `custompremium-…` rows parse into the same
+            // variant, so as_bytes keeps one canonical form.
+            Env::Premium(name) => name.clone().into_bytes(),
         }
     }
 
@@ -56,6 +69,7 @@ impl Env {
             Env::Production => Cow::Borrowed("production"),
             Env::Named(name) => Cow::Borrowed(name.as_str()),
             Env::Custom(name) => Cow::Owned(format!("custom{}", name)),
+            Env::Premium(name) => Cow::Borrowed(name.as_str()),
         }
     }
 
@@ -94,17 +108,15 @@ impl Env {
         name.strip_prefix("sf")?.parse().ok()
     }
 
-    /// Premium slot env (`custompremium-…`): a dedicated node we run for the
-    /// account. It is not a personal env — the user does not create nodes
-    /// there — but it is still theirs, so the cabinet may read its nodes.
+    /// Premium slot env (`custompremium-…` / `premium-…` / `premiumNNNN`): a
+    /// dedicated node we run for the account. It is not a personal env — the
+    /// user does not create nodes there — but it is still theirs, so the
+    /// cabinet may read its nodes.
     pub fn is_premium(&self) -> bool {
-        // Two spellings live in production: the legacy `custompremium-<slot>`
-        // envs (parsed as `Custom`) and the new dedicated slots named
-        // `premiumNNNN`, which are ordinary named shards (`Named`). Both are a
-        // premium slot, and the ownership checks (`owned_env`, premium
-        // inventory) must treat them the same — otherwise a slot's own node is
-        // invisible to its subscriber and the LK hides the servers card.
+        // All premium spellings parse into `Env::Premium`; the older variants
+        // keep matching for rows written before the variant existed.
         match self {
+            Env::Premium(_) => true,
             Env::Custom(name) | Env::Named(name) => name.starts_with("premium"),
             _ => false,
         }
@@ -145,6 +157,7 @@ impl std::fmt::Display for Env {
             Env::Production => write!(f, "production"),
             Env::Named(name) => write!(f, "{}", name),
             Env::Custom(name) => write!(f, "custom{}", name),
+            Env::Premium(name) => write!(f, "{}", name),
         }
     }
 }
@@ -164,6 +177,14 @@ impl FromStr for Env {
             "gaming" => Ok(Env::Gaming),
             "bs" => Ok(Env::Bs),
             "bs-prem" | "bsprem" => Ok(Env::BsPrem),
+            // Premium slots: the legacy grant spelling (`custompremium-…`),
+            // and the bare node spelling (`premium-…` / `premiumNNNN`) parse
+            // into ONE variant so the slot's grant and its nodes share a
+            // single cache key. Must come before the `custom*` arm.
+            s if s.starts_with("custompremium") => {
+                Ok(Env::Premium(strip_custom_prefix(s).to_string()))
+            }
+            s if s.starts_with("premium") => Ok(Env::Premium(s.to_string())),
             s if s.starts_with("custom") => Ok(Env::Custom(strip_custom_prefix(s).to_string())),
             s if s.starts_with("personal") => Ok(Env::Custom(s.to_string())),
             s if is_shard_name(s) => Ok(Env::Named(s.to_string())),
@@ -381,18 +402,35 @@ mod tests {
 
     #[test]
     fn premium_slots_are_recognised_in_both_spellings() {
-        // Legacy slots live in `custompremium-<slot>` envs…
-        let legacy: Env = "custompremium-prem02-1".parse().unwrap();
+        // The grant row (`custompremium-<slot>`) and the node row
+        // (`premium-<slot>`) must parse into the SAME variant: they used to
+        // land in different cache keys (`Custom` vs `Named`), the slot's
+        // nodes were invisible to the grant, and the cabinet showed the slot
+        // as "provisioning" while peers found no cards for it.
+        let legacy: Env = "custompremium-a65e52c6af0e".parse().unwrap();
+        let node: Env = "premium-a65e52c6af0e".parse().unwrap();
+        assert_eq!(legacy, node);
+        assert!(matches!(legacy, Env::Premium(_)));
         assert!(legacy.is_premium());
-        // …and the dedicated slots are plain named shards (`premium0002`).
-        // Missing this case hid the slot's own node from `owned_env`, so the
-        // LK's servers card stayed empty for a premium subscriber.
-        let slot: Env = "premium0002".parse().unwrap();
-        assert_eq!(slot, Env::Named("premium0002".to_string()));
-        assert!(slot.is_premium());
+        // The legacy short-slot spelling and the numbered dedicated slots
+        // follow the same rule.
+        assert!("custompremium-prem02-1".parse::<Env>().unwrap().is_premium());
+        assert!("premium0002".parse::<Env>().unwrap().is_premium());
+        // Serialization round-trips without a prefix glued on.
+        assert_eq!(node.to_string(), "premium-a65e52c6af0e");
+        assert_eq!(
+            serde_json::to_string(&node).unwrap(),
+            "\"premium-a65e52c6af0e\""
+        );
+        let back: Env = serde_json::from_str("\"premium-a65e52c6af0e\"").unwrap();
+        assert_eq!(back, node);
         // A non-premium shard must stay untouched.
         assert!(!Env::from_str("super-duper").unwrap().is_premium());
         assert!(!Env::Dev.is_premium());
+        // Personal envs keep their own variant.
+        let personal: Env = "personal1111".parse().unwrap();
+        assert!(matches!(personal, Env::Custom(_)));
+        assert!(personal.is_personal());
     }
 
     #[test]

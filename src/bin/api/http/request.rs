@@ -79,6 +79,11 @@ pub enum TagReq {
 
     #[serde(alias = "mtproto", alias = "Mtproto")]
     Mtproto,
+
+    /// Every protocol the subscription serves — a kind=all share feed has no
+    /// proto selector of its own: the link shares the owner's whole set.
+    #[serde(alias = "all", alias = "All")]
+    AllProtos,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Hash, Eq)]
@@ -128,6 +133,20 @@ impl TagReq {
             TagReq::VlessXhttpReality => vec![Tag::VlessXhttpReality],
             TagReq::VlessXhttpCdn => vec![Tag::VlessXhttpCdn],
             TagReq::Mtproto => vec![Tag::Mtproto],
+            // A kind=all share feed has no proto selector of its own: the
+            // link shares the owner's whole set.
+            TagReq::AllProtos => vec![
+                Tag::VlessTcpReality,
+                Tag::VlessGrpcReality,
+                Tag::VlessXhttpReality,
+                Tag::VlessXhttpCdn,
+                Tag::Vmess,
+                Tag::Shadowsocks,
+                Tag::Hysteria2,
+                Tag::Wireguard,
+                Tag::AmneziaWg,
+                Tag::AmneziaWgMobile,
+            ],
         }
     }
 
@@ -149,6 +168,8 @@ impl TagReq {
             // total for callers that group tags.
             Tag::WireguardPeer => TagReq::Wireguard,
             Tag::Mtproto => TagReq::Mtproto,
+            #[allow(unreachable_patterns)]
+            _ => TagReq::AllProtos,
         }
     }
 }
@@ -736,6 +757,9 @@ impl SubscriptionInfoRequest {
             VlessXhttpReality => [Txt, Base64, Clash].into(),
             VlessXhttpCdn => [Txt, Base64, Clash].into(),
             Mtproto => [].into(),
+            // A kind=all share feed is the owner's whole set: same formats
+            // the owner feed allows.
+            AllProtos => [Txt, Base64, Clash].into(),
         }
     }
 
