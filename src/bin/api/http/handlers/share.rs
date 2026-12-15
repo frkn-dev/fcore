@@ -244,13 +244,7 @@ fn mint_response(
     kind: &str,
 ) -> warp::reply::Response {
     let shown = display_token(token);
-    // A shared subscription is imported like a normal subscription link
-    // (services + per-node configs), not as one connection.
-    let share_url = if kind == SHARE_KIND_SUB {
-        format!("frkn://sub/shared/{}", shown)
-    } else {
-        format!("frkn://conn/{}", shown)
-    };
+    let share_url = share_link_url(kind, &shown);
     warp::reply::json(&serde_json::json!({
         "share_token": token,
         "share_url": share_url,
@@ -259,6 +253,20 @@ fn mint_response(
         "created_at": fmt_ts(created_at),
     }))
     .into_response()
+}
+
+/// The importable link for a token. Both subscription-scoped kinds (`sub`:
+/// one region, `all`: the whole subscription) are imported like a normal
+/// subscription — services plus per-node configs — so they carry the
+/// `frkn://sub/shared/` prefix. Only a single-connection share is
+/// `frkn://conn/`, whose token the client validates as 16 Crockford chars: a
+/// uuid token behind that prefix is rejected by the app as a malformed link.
+pub(crate) fn share_link_url(kind: &str, shown: &str) -> String {
+    if kind == SHARE_KIND_SUB || kind == SHARE_KIND_ALL {
+        format!("frkn://sub/shared/{shown}")
+    } else {
+        format!("frkn://conn/{shown}")
+    }
 }
 
 // ============================================================================
@@ -1879,6 +1887,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A whole-subscription token is a uuid, and the client only accepts
+    // `frkn://conn/` for 16-char Crockford tokens: behind that prefix it
+    // answers "malformed share token". Subscription-scoped kinds must be
+    // imported as a shared subscription, so the link carries the
+    // `frkn://sub/shared/` prefix for both `sub` and `all`.
+    #[test]
+    fn test_share_link_url_matches_the_recipients_format() {
+        assert_eq!(
+            share_link_url(SHARE_KIND_ALL, "37bb67c6-693f-4da1-a151-0cfaacfc2baf"),
+            "frkn://sub/shared/37bb67c6-693f-4da1-a151-0cfaacfc2baf"
+        );
+        assert_eq!(
+            share_link_url(SHARE_KIND_SUB, "37bb67c6-693f-4da1-a151-0cfaacfc2baf"),
+            "frkn://sub/shared/37bb67c6-693f-4da1-a151-0cfaacfc2baf"
+        );
+        assert_eq!(
+            share_link_url(SHARE_KIND_CONN, "meaz-fhj0-hjha-3dwq"),
+            "frkn://conn/meaz-fhj0-hjha-3dwq"
+        );
+    }
 
     #[test]
     fn test_generate_share_token_charset_and_length() {
