@@ -519,6 +519,16 @@ where
         }
     };
 
+    // Free gift days of the migration campaign. Read from the row as well:
+    // the admin extension writes it, so a cached value would lag behind.
+    let gift_days = match memory.db.sub().gift_days(&sub_id).await {
+        Ok(days) => days,
+        Err(e) => {
+            tracing::warn!("subscription {} gift_days read failed: {}", sub_id, e);
+            0
+        }
+    };
+
     // Safe projection of every connection of the subscription (soft-deleted
     // included, the front hides them) with the user-facing device label
     // from the side map — no key material, addresses or tokens.
@@ -918,6 +928,7 @@ where
         is_deleted,
         v2_since,
         traffic_exhausted,
+        gift_days,
     };
 
     Ok(Box::new(warp::reply::json(&sub_resp)))
@@ -1830,6 +1841,7 @@ mod tests {
             is_deleted: false,
             v2_since: None,
             traffic_exhausted: false,
+            gift_days: 0,
         };
 
         let value = serde_json::to_value(&response).unwrap();

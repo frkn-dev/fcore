@@ -1065,6 +1065,11 @@ pub struct AdminCreateSubscriptionRequest {
 #[derive(Debug, Deserialize)]
 pub struct AdminExtendSubscriptionRequest {
     pub days: i64,
+    /// Free gift days: when true the same `days` are also added to
+    /// `subscriptions.gift_days`, which the cabinet shows as
+    /// «Вам добавлено N дней бесплатно».
+    #[serde(default)]
+    pub gift: bool,
 }
 
 pub async fn admin_api_create_subscription_handler<N, C, S>(
@@ -1185,6 +1190,14 @@ where
             };
             if let Some(expires_at) = expires_at {
                 super::peers::renew_grant_access(&memory, subscription_id, expires_at).await;
+            }
+            if req.gift {
+                if let Err(e) = memory.db.sub().add_gift_days(&subscription_id, req.days).await {
+                    error!(
+                        "Failed to record gift days for subscription {}: {:?}",
+                        subscription_id, e
+                    );
+                }
             }
             Ok(Box::new(warp::reply::json(
                 &serde_json::json!({"id": subscription_id, "days_added": req.days}),

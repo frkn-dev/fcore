@@ -101,6 +101,58 @@ impl PgSubscription {
         Ok(row.map(|row| (row.get("plane"), row.get("v2_since"))))
     }
 
+    /// Free gift days of a subscription (the migration bonus the cabinet
+    /// shows as «Вам добавлено N дней бесплатно»). Read on its own so a
+    /// freshly written value is visible without waiting for a memory reload.
+    /// An older schema without the column reads as 0.
+    pub async fn gift_days(&self, id: &uuid::Uuid) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = match client
+            .query_opt(
+                "SELECT gift_days FROM subscriptions WHERE id = $1",
+                &[id],
+            )
+            .await
+        {
+            Ok(row) => row,
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_COLUMN) => {
+                return Ok(0)
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        Ok(row
+            .and_then(|row| row.try_get::<_, i32>("gift_days").ok())
+            .map(i64::from)
+            .unwrap_or(0))
+    }
+
+    /// Adds `days` to `subscriptions.gift_days` and returns the new total.
+    pub async fn add_gift_days(&self, sub_id: &uuid::Uuid, days: i64) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let now = chrono::Utc::now();
+        let days = i32::try_from(days).unwrap_or_default();
+
+        let row = client
+            .query_one(
+                r#"
+                UPDATE subscriptions
+                SET gift_days = COALESCE(gift_days, 0) + $1,
+                    updated_at = $2
+                WHERE id = $3
+                RETURNING gift_days
+                "#,
+                &[&days, &now, sub_id],
+            )
+            .await?;
+
+        Ok(i64::from(row.try_get::<_, i32>("gift_days").unwrap_or(0)))
+    }
+
     /// One `INSERT INTO subscriptions` for a freshly built row, shared by
     /// `create` and the limit-aware child insert so both always write the
     /// same set of columns. Generic over the client so it works both on a

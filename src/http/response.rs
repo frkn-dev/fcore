@@ -117,6 +117,10 @@ pub struct SubscriptionResponse {
     /// field, which reads as `false`.
     #[serde(default)]
     pub traffic_exhausted: bool,
+    /// Free gift days of the migration campaign: the cabinet shows
+    /// «Вам добавлено N дней бесплатно». Older backends omit the field.
+    #[serde(default)]
+    pub gift_days: i64,
 }
 
 fn default_plane() -> String {
