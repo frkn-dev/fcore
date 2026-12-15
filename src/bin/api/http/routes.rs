@@ -1101,6 +1101,15 @@ where
             .and(with_param_string(api_base.clone()))
             .and_then(mgmt_share_all_mint_handler);
 
+        // Owner view of the subscription's share links for the site's proxy.
+        let post_shares_mgmt_route = warp::post()
+            .and(warp::path("shares"))
+            .and(warp::path::end())
+            .and(mgmt_auth.clone())
+            .and(warp::body::json::<MgmtSharesListRequest>())
+            .and(with_sync(self.sync.clone()))
+            .and_then(mgmt_shares_list_handler);
+
         let post_share_revoke_mgmt_route = warp::post()
             .and(warp::path("share"))
             .and(warp::path("revoke"))
@@ -2503,6 +2512,7 @@ where
             .or(get_a_connection_route)
             // Share (mgmt)
             .or(post_share_all_mgmt_route)
+            .or(post_shares_mgmt_route)
             .or(post_share_sub_mgmt_route)
             .or(post_share_mgmt_route)
             .or(post_share_revoke_mgmt_route)

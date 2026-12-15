@@ -1549,6 +1549,63 @@ where
     Ok(http::internal_error("share mint failed").into_response())
 }
 
+/// POST /shares (mgmt) — list the subscription's active share tokens for the
+/// site's proxy: the owner view with limits and state. Same payload as the
+/// AGW /v1/shares route minus the auth_data indirection: the mgmt caller
+/// names the subscription directly.
+#[derive(Debug, Deserialize)]
+pub struct MgmtSharesListRequest {
+    pub subscription_id: uuid::Uuid,
+}
+
+/// POST /shares (mgmt) — owner view of the subscription's share links.
+pub async fn mgmt_shares_list_handler<N, C, S>(
+    req: MgmtSharesListRequest,
+    memory: MemSync<N, C, S>,
+) -> Result<warp::reply::Response, warp::Rejection>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    Connection: From<C>,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq + From<Subscription>,
+{
+    let rows = match memory.db.share().list_active(&req.subscription_id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            error!("mgmt shares list failed for sub {}: {}", req.subscription_id, e);
+            return Ok(http::internal_error("share list failed").into_response());
+        }
+    };
+
+    let shares: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "share_token": r.token,
+                "label": r.label,
+                "node_id": r.node_id,
+                "kind": r.kind,
+                "created_at": fmt_ts(&r.created_at),
+                "last_used_at": r.last_used_at.as_ref().map(fmt_ts),
+                "expires_at": r.expires_at.as_ref().map(fmt_ts),
+                "traffic_limit": r.traffic_limit,
+                "max_devices": r.max_devices,
+                "suspended": r.suspended_at.is_some(),
+                "suspend_reason": r.suspend_reason,
+            })
+        })
+        .collect();
+
+    Ok(warp::reply::json(&serde_json::json!({ "shares": shares })).into_response())
+}
+
 /// POST /share/revoke — revoke via mgmt auth. Revokes only when the token's
 /// subscription matches the request's; unknown/revoked/mismatched tokens all
 /// get the uniform 404 share_not_found.
