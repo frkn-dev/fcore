@@ -19,7 +19,7 @@ impl WireguardServerConfig {
 
         let mut private_key = None;
         let mut address = None;
-        let mut dns = vec![];
+        let mut dns: Option<Vec<String>> = None;
         let mut port = None;
 
         let interface = path
@@ -52,13 +52,14 @@ impl WireguardServerConfig {
             }
 
             if line.starts_with("DNS") {
-                dns = line
-                    .split('=')
-                    .nth(1)
-                    .unwrap_or("")
-                    .split(',')
-                    .filter_map(|v| v.trim().parse().ok())
-                    .collect();
+                dns = Some(
+                    line.split('=')
+                        .nth(1)
+                        .unwrap_or("")
+                        .split(',')
+                        .filter_map(|v| v.trim().parse().ok())
+                        .collect(),
+                );
             }
         }
 
@@ -67,7 +68,7 @@ impl WireguardServerConfig {
             port: port.ok_or_else(|| Error::Custom("no ListenPort".into()))?,
             private_key: private_key.ok_or_else(|| Error::Custom("no PrivateKey".into()))?,
             address: address.ok_or_else(|| Error::Custom("no Address".into()))?,
-            dns: Some(dns),
+            dns,
         })
     }
 }
@@ -116,9 +117,21 @@ impl TryFrom<WireguardServerConfig> for WireguardSettings {
             .parse::<IpAddrMask>()
             .map_err(|_| Error::Custom("Invalid WG address".into()))?;
 
-        let dns = cfg
-            .dns
-            .unwrap_or_default()
+        // No resolver default: a config without `DNS =` must fail to load
+        // instead of silently registering an empty resolver list.
+        let dns_raw = cfg.dns.ok_or_else(|| {
+            Error::Custom(
+                "WG config declares no DNS = line: add `DNS = 1.1.1.1, 1.0.0.1` to [Interface]"
+                    .into(),
+            )
+        })?;
+        if dns_raw.is_empty() {
+            return Err(Error::Custom(
+                "WG config declares no resolvers in the DNS = line".into(),
+            ));
+        }
+
+        let dns = dns_raw
             .into_iter()
             .map(|d| d.parse::<Ipv4Addr>())
             .collect::<Result<Vec<_>, _>>()
