@@ -1534,20 +1534,28 @@ where
         // A kind=all token shares the whole subscription: the recipient gets
         // the owner's entire live connection set, same view the owner has.
         // A suspended/expired token 404s above and never reaches here.
-        Some(row) if row.kind == share::SHARE_KIND_ALL => sub_id
-            .and_then(|sub_id| mem.connections.get_by_subscription_id(&sub_id))
-            .map(|cs| {
-                cs.into_iter()
-                    .filter(|(conn_id, _)| {
-                        !share::is_share_connection(&mem.share_conns, conn_id)
-                            && main_feed_connection_visible(
-                                &mem.main_feed_excluded_conns,
-                                conn_id,
-                                true,
-                            )
-                    })
-                    .collect::<Vec<_>>()
-            }),
+        Some(row) if row.kind == share::SHARE_KIND_ALL => {
+            // A link minted with the cabinet's segment selector lists only
+            // the envs its owner ticked; `None` keeps the whole subscription.
+            let scope = share::scope_envs_of(row);
+            sub_id
+                .and_then(|sub_id| mem.connections.get_by_subscription_id(&sub_id))
+                .map(|cs| {
+                    cs.into_iter()
+                        .filter(|(conn_id, conn)| {
+                            !share::is_share_connection(&mem.share_conns, conn_id)
+                                && main_feed_connection_visible(
+                                    &mem.main_feed_excluded_conns,
+                                    conn_id,
+                                    true,
+                                )
+                                && scope
+                                    .as_ref()
+                                    .is_none_or(|envs| envs.contains(&conn.get_env()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+        }
         Some(row) => mem
             .connections
             .get(&row.connection_id)
@@ -1819,6 +1827,11 @@ pub struct GatewayConfigParams<'a> {
     pub server_country_code: Option<&'a str>,
     pub connection_id: Option<uuid::Uuid>,
     pub node_id: Option<uuid::Uuid>,
+    /// Envs a whole-subscription share token is limited to. `None` = no
+    /// restriction (the owner's own request, or a link minted before the
+    /// cabinet had the segment selector). A requested server outside the
+    /// scope is skipped exactly like a missing one.
+    pub scope_envs: Option<&'a [fcore::Env]>,
 }
 
 /// Builds the gateway config for an active subscription: picks a matching
@@ -1929,6 +1942,13 @@ where
             continue;
         }
         let conn_tag = conn.get_proto().proto();
+        // A scoped whole-subscription link serves only the segments its
+        // owner ticked; everything else behaves as if it were not there.
+        if let Some(scope) = params.scope_envs {
+            if !scope.contains(&conn.get_env()) {
+                continue;
+            }
+        }
         // Rights first: no grant for this env+protocol means no config, even
         // if the row still exists in `connections`.
         if let Some(allowed) = &allowed {
@@ -2303,6 +2323,7 @@ where
         server_country_code: req.server_country_code.as_deref(),
         connection_id: req.connection_id,
         node_id: req.node_id,
+        scope_envs: None,
     };
 
     match build_gateway_config_response(

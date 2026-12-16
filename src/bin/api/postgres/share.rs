@@ -49,6 +49,10 @@ pub struct ShareTokenRow {
     /// unpaid, the link expired or its traffic ran out. A renewal clears it.
     pub suspended_at: Option<DateTime<Utc>>,
     pub suspend_reason: Option<String>,
+    /// Envs the recipient may see (`kind = 'all'`): the segments the owner
+    /// ticked in the cabinet. `None`/empty = the whole subscription, which is
+    /// how every link minted before the selector behaved.
+    pub scope_envs: Option<Vec<String>>,
 }
 
 /// Persists share tokens. No in-memory sync on purpose: the token lookup
@@ -129,6 +133,12 @@ impl PgShare {
                 ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS max_devices INT;
                 ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
                 ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS suspend_reason TEXT;
+
+                -- Envs a whole-subscription link hands to its recipient
+                -- (kind = 'all'). NULL = every env the owner can serve, the
+                -- pre-selector behavior; the cabinet writes the ticked
+                -- segments as `Env::as_str` spellings.
+                ALTER TABLE share_tokens ADD COLUMN IF NOT EXISTS scope_envs TEXT[];
                 "#,
             )
             .await?;
@@ -153,6 +163,7 @@ impl PgShare {
             max_devices: row.try_get("max_devices").unwrap_or(None),
             suspended_at: row.try_get("suspended_at").unwrap_or(None),
             suspend_reason: row.try_get("suspend_reason").unwrap_or(None),
+            scope_envs: row.try_get("scope_envs").unwrap_or(None),
         }
     }
 
@@ -173,7 +184,8 @@ impl PgShare {
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
                        source_connection_id, label, kind, created_at, last_used_at, revoked_at,
-                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason,
+                       scope_envs
                 FROM share_tokens
                 WHERE source_connection_id = $1
                   AND node_id IS NOT DISTINCT FROM $2
@@ -202,7 +214,8 @@ impl PgShare {
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
                        source_connection_id, label, kind, created_at, last_used_at, revoked_at,
-                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason,
+                       scope_envs
                 FROM share_tokens
                 WHERE subscription_id = $1 AND label = $2 AND kind = 'sub'
                   AND revoked_at IS NULL
@@ -229,7 +242,8 @@ impl PgShare {
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
                        source_connection_id, label, kind, created_at, last_used_at, revoked_at,
-                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason,
+                       scope_envs
                 FROM share_tokens
                 WHERE subscription_id = $1 AND label = $2 AND kind = 'all'
                   AND revoked_at IS NULL
@@ -298,7 +312,8 @@ impl PgShare {
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
                        source_connection_id, label, kind, created_at, last_used_at, revoked_at,
-                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason,
+                       scope_envs
                 FROM share_tokens
                 WHERE subscription_id = $1 AND revoked_at IS NULL
                 "#,
@@ -320,7 +335,8 @@ impl PgShare {
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
                        source_connection_id, label, kind, created_at, last_used_at, revoked_at,
-                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason,
+                       scope_envs
                 FROM share_tokens
                 WHERE kind = 'all' AND revoked_at IS NULL
                 "#,
@@ -359,8 +375,8 @@ impl PgShare {
                 r#"
                 INSERT INTO share_tokens
                 (token, subscription_id, connection_id, node_id, source_connection_id, label, kind,
-                 expires_at, traffic_limit, max_devices)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 expires_at, traffic_limit, max_devices, scope_envs)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 ON CONFLICT DO NOTHING
                 "#,
                 &[
@@ -374,6 +390,7 @@ impl PgShare {
                     &row.expires_at,
                     &row.traffic_limit,
                     &row.max_devices,
+                    &row.scope_envs,
                 ],
             )
             .await?;
@@ -390,7 +407,8 @@ impl PgShare {
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
                        source_connection_id, label, kind, created_at, last_used_at, revoked_at,
-                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason,
+                       scope_envs
                 FROM share_tokens
                 WHERE token = $1
                 "#,
@@ -410,7 +428,8 @@ impl PgShare {
                 r#"
                 SELECT token, subscription_id, connection_id, node_id,
                        source_connection_id, label, kind, created_at, last_used_at, revoked_at,
-                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason
+                       expires_at, traffic_limit, max_devices, suspended_at, suspend_reason,
+                       scope_envs
                 FROM share_tokens
                 WHERE subscription_id = $1 AND revoked_at IS NULL
                 ORDER BY created_at

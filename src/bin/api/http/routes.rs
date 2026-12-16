@@ -1110,6 +1110,17 @@ where
             .and(with_sync(self.sync.clone()))
             .and_then(mgmt_shares_list_handler);
 
+        // Segments the cabinet's share selector may offer for a
+        // subscription: env, kind and how many online servers it holds.
+        let post_share_envs_mgmt_route = warp::post()
+            .and(warp::path("share"))
+            .and(warp::path("envs"))
+            .and(warp::path::end())
+            .and(mgmt_auth.clone())
+            .and(warp::body::json::<MgmtShareEnvsRequest>())
+            .and(with_sync(self.sync.clone()))
+            .and_then(mgmt_share_envs_handler);
+
         let post_share_revoke_mgmt_route = warp::post()
             .and(warp::path("share"))
             .and(warp::path("revoke"))
@@ -2513,6 +2524,7 @@ where
             // Share (mgmt)
             .or(post_share_all_mgmt_route)
             .or(post_shares_mgmt_route)
+            .or(post_share_envs_mgmt_route)
             .or(post_share_sub_mgmt_route)
             .or(post_share_mgmt_route)
             .or(post_share_revoke_mgmt_route)

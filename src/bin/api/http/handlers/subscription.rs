@@ -1096,6 +1096,7 @@ where
         base_url,
         support_contact,
         None,
+        None,
         traffic_mode_enabled,
         metered_conns,
     )
@@ -1115,6 +1116,10 @@ pub(crate) async fn subscription_feed_inner<N, C, S>(
     base_url: String,
     support_contact: String,
     share: Option<ShareFeedScope>,
+    // Segments a whole-subscription share link is limited to. `None` = no
+    // restriction: the owner's own feed, or a link minted before the cabinet
+    // had the segment selector. Applied on top of `req.env`, never instead.
+    env_scope: Option<Vec<fcore::Env>>,
     traffic_mode_enabled: bool,
     metered_conns: Vec<String>,
 ) -> Result<Box<dyn warp::Reply + Send>, warp::Rejection>
@@ -1217,6 +1222,13 @@ where
                 req.conn.is_none() && share.is_none(),
             ) {
                 return false;
+            }
+
+            // A scoped share link serves only the segments its owner ticked.
+            if let Some(scope) = env_scope.as_ref() {
+                if !scope.contains(&conn.get_env()) {
+                    return false;
+                }
             }
 
             match env_filter {

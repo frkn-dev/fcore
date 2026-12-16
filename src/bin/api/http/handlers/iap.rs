@@ -449,6 +449,7 @@ where
         server_country_code: None,
         connection_id: None,
         node_id: None,
+        scope_envs: None,
     };
 
     // Freshly renewed: the subscription has paid time, so serving access is

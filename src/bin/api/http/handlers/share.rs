@@ -31,14 +31,15 @@ use super::super::super::{
     },
 };
 
-pub(crate) use super::super::super::postgres::share::{SHARE_KIND_ALL, SHARE_KIND_CONN, SHARE_KIND_SUB};
+pub(crate) use super::super::super::postgres::share::{
+    SHARE_KIND_ALL, SHARE_KIND_CONN, SHARE_KIND_SUB,
+};
 use super::super::request::{EnvFilter, ShareFeedQuery, SubscriptionInfoRequest, TagReq};
 use super::amnezia::{
     build_gateway_config_response, extract_subscription_id, subscription_expired_response,
-    GatewayConfigParams,
-    GatewayConfigRequest,
+    GatewayConfigParams, GatewayConfigRequest,
 };
-use super::connection::create_connection_inner;
+use super::connection::{create_connection_inner, main_feed_connection_visible};
 use super::subscription::{conn_link_label, subscription_feed_inner, ShareFeedScope};
 
 /// Per-subscription cap on active (non-revoked) share tokens.
@@ -269,6 +270,41 @@ pub(crate) fn share_link_url(kind: &str, shown: &str) -> String {
     }
 }
 
+/// Segments a whole-subscription (`kind = 'all'`) token is limited to.
+///
+/// `None` = the whole subscription, which is what every link minted before the
+/// cabinet had the segment selector does. Unparsable stored names are dropped
+/// rather than failing the whole link: a stale name must not brick the feed.
+pub(crate) fn scope_envs_of(row: &ShareTokenRow) -> Option<Vec<fcore::Env>> {
+    let mut envs: Vec<fcore::Env> = Vec::new();
+    for name in row.scope_envs.as_deref().unwrap_or_default() {
+        if let Ok(env) = <fcore::Env as std::str::FromStr>::from_str(name.trim()) {
+            if !envs.contains(&env) {
+                envs.push(env);
+            }
+        }
+    }
+    if envs.is_empty() {
+        None
+    } else {
+        Some(envs)
+    }
+}
+
+/// The cabinet label of a segment kind. The page localizes by `kind`; the
+/// shard's own name is the only label that needs no translation.
+pub(crate) fn segment_kind(env: &fcore::Env) -> &'static str {
+    if env.is_premium() {
+        "premium"
+    } else if env.is_personal() {
+        "selfhosted"
+    } else if env.is_frkn_shared() {
+        "standard"
+    } else {
+        "shard"
+    }
+}
+
 // ============================================================================
 // Mint decision (idempotency + limit), extracted for tests
 // ============================================================================
@@ -303,7 +339,10 @@ pub(crate) enum ShareSuspend {
 /// One-token enforcement of a kind=all link: its own expiry against now.
 /// The traffic half needs a DB read (peer_traffic of the recipient's
 /// devices) and lives in the enforcement tick, not here.
-pub(crate) fn share_all_expired(row: &crate::postgres::share::ShareTokenRow, now: DateTime<Utc>) -> bool {
+pub(crate) fn share_all_expired(
+    row: &crate::postgres::share::ShareTokenRow,
+    now: DateTime<Utc>,
+) -> bool {
     row.expires_at.is_some_and(|e| e < now)
 }
 
@@ -341,6 +380,12 @@ pub struct MgmtShareMintRequest {
     pub node_id: Option<uuid::Uuid>,
 }
 
+/// POST /share/envs (mgmt) — the subscription's shareable segments.
+#[derive(Debug, Deserialize)]
+pub struct MgmtShareEnvsRequest {
+    pub subscription_id: uuid::Uuid,
+}
+
 /// POST /share/revoke (mgmt, service token).
 /// POST /share/sub (mgmt) — share a whole env+protocol as a subscription
 /// link (`frkn://sub/shared/<uuid>`): the recipient gets every server of
@@ -366,6 +411,10 @@ pub struct MgmtShareAllRequest {
     pub gb: Option<i64>,
     #[serde(default)]
     pub devices: Option<i32>,
+    /// Segments to hand out (`Env` spellings, e.g. `premium-03`, `sf0001`).
+    /// Absent/empty = the whole subscription, the pre-selector behavior.
+    #[serde(default)]
+    pub envs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -671,6 +720,8 @@ where
             max_devices: None,
             suspended_at: None,
             suspend_reason: None,
+            // Single-connection / single-env links carry no env selector.
+            scope_envs: None,
         };
 
         match db.insert(&row).await {
@@ -773,6 +824,7 @@ where
                 "max_devices": r.max_devices,
                 "suspended": r.suspended_at.is_some(),
                 "suspend_reason": r.suspend_reason,
+                "scope_envs": r.scope_envs,
             })
         })
         .collect();
@@ -943,8 +995,15 @@ where
     // owner's view of it, built by the same builder the owner's own client
     // goes through. The full-subscription path lives further down.
     if row.kind == SHARE_KIND_ALL {
-        return gateway_share_all_config_handler(req, row, memory, remote, x_forwarded_for,
-            rate_limiter).await;
+        return gateway_share_all_config_handler(
+            req,
+            row,
+            memory,
+            remote,
+            x_forwarded_for,
+            rate_limiter,
+        )
+        .await;
     }
 
     // A pinned token serves exactly its node. An env-wide token lets the
@@ -999,6 +1058,7 @@ where
         server_country_code: req.server_country_code.as_deref(),
         connection_id: Some(row.connection_id),
         node_id: Some(node_id),
+        scope_envs: None,
     };
 
     match build_gateway_config_response(&memory, &row.subscription_id, &params, false, &[]).await {
@@ -1086,6 +1146,8 @@ where
     }
 
     let service_protocol = req.service_protocol.as_deref().unwrap_or("");
+    // The segments this link hands out; `None` = the whole subscription.
+    let scope_envs = scope_envs_of(&row);
     let params = GatewayConfigParams {
         service_protocol,
         service_type: SHARE_SERVICE_TYPE,
@@ -1093,6 +1155,7 @@ where
         server_country_code: req.server_country_code.as_deref(),
         connection_id: req.connection_id,
         node_id: req.node_id,
+        scope_envs: scope_envs.as_deref(),
     };
 
     match build_gateway_config_response(&memory, &sub_id, &params, false, &[]).await {
@@ -1486,7 +1549,10 @@ where
         }
         Ok(None) => {}
         Err(e) => {
-            error!("share all mint: lookup failed for sub {}: {}", req.subscription_id, e);
+            error!(
+                "share all mint: lookup failed for sub {}: {}",
+                req.subscription_id, e
+            );
             return Ok(http::internal_error("share lookup failed").into_response());
         }
     }
@@ -1494,13 +1560,69 @@ where
     let active_count = match db.count_active(&req.subscription_id).await {
         Ok(v) => v,
         Err(e) => {
-            error!("share all mint: count failed for sub {}: {}", req.subscription_id, e);
+            error!(
+                "share all mint: count failed for sub {}: {}",
+                req.subscription_id, e
+            );
             return Ok(http::internal_error("share lookup failed").into_response());
         }
     };
     if active_count >= MAX_SHARES_PER_SUBSCRIPTION {
         return Ok(http::conflict("share_limit_reached").into_response());
     }
+
+    // Segment selector: absent/empty = the whole subscription (the behavior
+    // before the cabinet had the selector). A name that does not parse, or one
+    // this subscription cannot serve right now, is a client error: minting a
+    // link that shows nothing would read as a bug to the recipient.
+    let scope_envs: Option<Vec<String>> = match req.envs.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            let mut wanted: Vec<fcore::Env> = Vec::new();
+            for name in raw {
+                match <fcore::Env as std::str::FromStr>::from_str(name.trim()) {
+                    Ok(env) => {
+                        if !wanted.contains(&env) {
+                            wanted.push(env);
+                        }
+                    }
+                    Err(_) => {
+                        warn!(
+                            "share all mint: unparsable env {:?} for sub {}",
+                            name, req.subscription_id
+                        );
+                        return Ok(http::bad_request("invalid_env").into_response());
+                    }
+                }
+            }
+            let served: Vec<fcore::Env> = {
+                let mem = memory.memory.read().await;
+                let mut envs: Vec<fcore::Env> = Vec::new();
+                for (conn_id, conn) in mem
+                    .connections
+                    .get_by_subscription_id(&req.subscription_id)
+                    .unwrap_or_default()
+                {
+                    if conn.get_deleted() || is_share_connection(&mem.share_conns, &conn_id) {
+                        continue;
+                    }
+                    let env = conn.get_env();
+                    if !envs.contains(&env) {
+                        envs.push(env);
+                    }
+                }
+                envs
+            };
+            if let Some(unknown) = wanted.iter().find(|env| !served.contains(env)) {
+                warn!(
+                    "share all mint: env {} is not served by sub {}",
+                    unknown, req.subscription_id
+                );
+                return Ok(http::bad_request("invalid_env").into_response());
+            }
+            Some(wanted.iter().map(|env| env.as_str().to_string()).collect())
+        }
+        _ => None,
+    };
 
     // A kind=all token needs no child connection: nothing to mint, nothing
     // to revoke — the enforcement tick flips the row's suspended_at.
@@ -1515,13 +1637,12 @@ where
         created_at: Utc::now(),
         last_used_at: None,
         revoked_at: None,
-        expires_at: req
-            .days
-            .map(|d| Utc::now() + chrono::Duration::days(d)),
+        expires_at: req.days.map(|d| Utc::now() + chrono::Duration::days(d)),
         traffic_limit: req.gb.map(|g| g * 1024 * 1024 * 1024),
         max_devices: req.devices,
         suspended_at: None,
         suspend_reason: None,
+        scope_envs,
     };
 
     for _ in 0..3 {
@@ -1587,7 +1708,10 @@ where
     let rows = match memory.db.share().list_active(&req.subscription_id).await {
         Ok(rows) => rows,
         Err(e) => {
-            error!("mgmt shares list failed for sub {}: {}", req.subscription_id, e);
+            error!(
+                "mgmt shares list failed for sub {}: {}",
+                req.subscription_id, e
+            );
             return Ok(http::internal_error("share list failed").into_response());
         }
     };
@@ -1607,6 +1731,7 @@ where
                 "max_devices": r.max_devices,
                 "suspended": r.suspended_at.is_some(),
                 "suspend_reason": r.suspend_reason,
+                "scope_envs": r.scope_envs,
             })
         })
         .collect();
@@ -1739,6 +1864,8 @@ where
             app: query.app,
             conn: None,
         };
+        // The owner may hand out only some segments: the feed then carries
+        // those envs and nothing else.
         let resp = subscription_feed_inner(
             req,
             memory.clone(),
@@ -1747,6 +1874,7 @@ where
             base_url,
             support_contact,
             None,
+            scope_envs_of(&row),
             false,
             Vec::new(),
         )
@@ -1866,6 +1994,7 @@ where
         base_url,
         support_contact,
         Some(scope),
+        None,
         false,
         Vec::new(),
     )
@@ -1884,9 +2013,169 @@ where
     Ok(Box::new(resp))
 }
 
+/// POST /share/envs (mgmt) — the segments the cabinet's share selector may
+/// offer for this subscription: one row per env the account can serve right
+/// now, with the number of online servers behind it. Built from the same
+/// connection/node view the feed uses, so a ticked env always yields servers;
+/// an empty list means the account has nothing to share yet.
+pub async fn mgmt_share_envs_handler<N, C, S>(
+    req: MgmtShareEnvsRequest,
+    memory: MemSync<N, C, S>,
+) -> Result<warp::reply::Response, warp::Rejection>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq,
+    Connection: From<C>,
+{
+    let mem = memory.memory.read().await;
+    if mem.subscriptions.find_by_id(&req.subscription_id).is_none() {
+        return Ok(http::not_found("subscription_not_found").into_response());
+    }
+
+    // Group the account's own connections by env; share children are other
+    // people's credentials, not the owner's servers.
+    let mut by_env: Vec<(fcore::Env, Vec<fcore::Tag>)> = Vec::new();
+    for (conn_id, conn) in mem
+        .connections
+        .get_by_subscription_id(&req.subscription_id)
+        .unwrap_or_default()
+    {
+        if conn.get_deleted() || is_share_connection(&mem.share_conns, &conn_id) {
+            continue;
+        }
+        if !main_feed_connection_visible(&mem.main_feed_excluded_conns, &conn_id, true) {
+            continue;
+        }
+        let env = conn.get_env();
+        let proto = conn.get_proto().proto();
+        match by_env.iter_mut().find(|(e, _)| *e == env) {
+            Some((_, protos)) => {
+                if !protos.contains(&proto) {
+                    protos.push(proto);
+                }
+            }
+            None => by_env.push((env, vec![proto])),
+        }
+    }
+
+    let mut envs: Vec<(fcore::Env, &'static str, usize)> = by_env
+        .into_iter()
+        .map(|(env, protos)| {
+            let servers = mem
+                .nodes
+                .get_by_env(&env)
+                .unwrap_or_default()
+                .iter()
+                .filter(|n| n.status == NodeStatus::Online)
+                .filter(|n| n.inbounds.values().any(|i| protos.contains(&i.tag)))
+                .count();
+            let kind = segment_kind(&env);
+            (env, kind, servers)
+        })
+        .collect();
+
+    // Premium and own servers are what a user thinks of first; the shared pool
+    // and shards follow. Stable within a kind so the cabinet list does not
+    // jump between renders.
+    let rank = |kind: &str| match kind {
+        "premium" => 0,
+        "selfhosted" => 1,
+        "standard" => 2,
+        _ => 3,
+    };
+    envs.sort_by(|a, b| {
+        rank(a.1)
+            .cmp(&rank(b.1))
+            .then_with(|| a.0.as_str().cmp(&b.0.as_str()))
+    });
+
+    let rows: Vec<serde_json::Value> = envs
+        .into_iter()
+        .map(|(env, kind, servers)| {
+            let name = env.as_str().to_string();
+            serde_json::json!({
+                "env": name,
+                "kind": kind,
+                // Only a shard carries a user-facing name of its own.
+                "label": if kind == "shard" { name.clone() } else { String::new() },
+                "servers": servers,
+            })
+        })
+        .collect();
+
+    Ok(warp::reply::json(&serde_json::json!({
+        "status": 200,
+        "response": { "envs": rows },
+    }))
+    .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A whole-subscription token row with no limits and no scope — the shape
+    /// every link minted before the segment selector has.
+    fn all_row(scope: Option<Vec<&str>>) -> ShareTokenRow {
+        ShareTokenRow {
+            token: "t0ken".to_string(),
+            subscription_id: uuid::Uuid::nil(),
+            connection_id: uuid::Uuid::nil(),
+            node_id: None,
+            source_connection_id: None,
+            kind: SHARE_KIND_ALL.to_string(),
+            label: "probe".to_string(),
+            created_at: Utc::now(),
+            last_used_at: None,
+            revoked_at: None,
+            expires_at: None,
+            traffic_limit: None,
+            max_devices: None,
+            suspended_at: None,
+            suspend_reason: None,
+            scope_envs: scope.map(|v| v.into_iter().map(str::to_string).collect()),
+        }
+    }
+
+    // "No scope" is the pre-selector link: the recipient sees every env the
+    // owner can serve. It must stay that way for rows written before the
+    // column existed (NULL) and for an explicitly empty list.
+    #[test]
+    fn an_absent_or_empty_scope_means_the_whole_subscription() {
+        assert_eq!(scope_envs_of(&all_row(None)), None);
+        assert_eq!(scope_envs_of(&all_row(Some(vec![]))), None);
+    }
+
+    // Ticked segments survive the round trip as Env values, duplicates and
+    // padding collapse, and a name that no longer parses is dropped instead of
+    // bricking the recipient's feed.
+    #[test]
+    fn a_scope_round_trips_through_env_spellings() {
+        let scope = scope_envs_of(&all_row(Some(vec![
+            "premium-03", "premium-03", " sf0007 ", "no-such-shape!!",
+        ])))
+        .expect("scope present");
+        assert_eq!(scope.len(), 2);
+        assert!(scope.iter().any(|e| e.is_premium()));
+        assert!(scope.iter().any(|e| e.is_personal()));
+    }
+
+    // The cabinet renders one row per segment kind; a shard keeps its own name.
+    #[test]
+    fn segment_kinds_name_the_cabinet_rows() {
+        assert_eq!(segment_kind(&"premium-03".parse().unwrap()), "premium");
+        assert_eq!(segment_kind(&"sf0007".parse().unwrap()), "selfhosted");
+        assert_eq!(segment_kind(&"production".parse().unwrap()), "standard");
+        assert_eq!(segment_kind(&"super-duper-01".parse().unwrap()), "shard");
+    }
 
     // A whole-subscription token is a uuid, and the client only accepts
     // `frkn://conn/` for 16-char Crockford tokens: behind that prefix it
