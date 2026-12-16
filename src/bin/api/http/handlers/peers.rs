@@ -3974,21 +3974,6 @@ where
             );
         }
 
-        // Keep the row in step with the grant. A Standard purchase buys
-        // unlimited traffic for its term, so `plan_kind` must stop reading like
-        // the Super Duper pack the buyer came from — otherwise the device
-        // limiter, the cabinet (`traffic_exhausted`) and the rollout/report
-        // scripts keep treating a paying Standard customer as a metered pack.
-        match memory.db.sub().promote_to_standard(&subscription_id).await {
-            Ok(row) => {
-                memory.memory.write().await.subscriptions.update(row.into());
-            }
-            Err(e) => tracing::error!(
-                "plan purchase: grant written but subscription {} kept its old plan_kind: {}",
-                subscription_id,
-                e
-            ),
-        }
     }
 
     let used = memory

@@ -1976,10 +1976,7 @@ where
                     let owner_chat = crate::alerts::personal_owner(&env)
                         .or_else(|| shard_owners.get(&env).copied())
                         .and_then(|sub| owner_chats.get(&sub).cloned());
-                    // Два разных повода молчать: env принадлежит клиенту
-                    // (`quiet_env_prefixes`) или вообще не входит в те, за
-                    // которые мы отвечаем как за продукт (`envs`).
-                    let quiet = cfg.is_quiet_env(&env) || !cfg.env_allowed(&env);
+                    let quiet = cfg.is_quiet_env(&env);
                     let (delivered, route) = if let Some(chat) = owner_chat.as_deref() {
                         let ok =
                             crate::alerts::send_to_telegram_chat(&cfg, &client, chat, &text).await;
