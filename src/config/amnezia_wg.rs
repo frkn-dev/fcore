@@ -1,7 +1,7 @@
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::net::Ipv4Addr;
 
-use crate::{config::inbound::DEFAULT_TUNNEL_DNS, error::Error, WgKeys};
+use crate::{error::Error, WgKeys};
 
 use crate::memory::connection::wireguard::IpAddrMask;
 
@@ -606,16 +606,16 @@ impl TryFrom<AmneziaWgServerConfig> for AmneziaWgSettings {
             .parse::<IpAddrMask>()
             .map_err(|_| Error::Custom("Invalid AWG address".into()))?;
 
-        // A peer-plane config file without `DNS =` used to register an empty
-        // resolver list, which then differed from pool peers that declare one
-        // and degraded the node on every restart. Default it here so the
-        // inbound always carries the same resolvers the client config ships.
-        let mut dns = cfg.dns.unwrap_or_default();
+        // No resolver default: a config without `DNS =` registered an empty
+        // resolver list and clients got no DNS at all (only IP-routed apps
+        // like Telegram kept working). Refuse to load instead of inventing a
+        // default — the DNS line belongs to the node config.
+        let dns = cfg.dns.unwrap_or_default();
         if dns.is_empty() {
-            dns = DEFAULT_TUNNEL_DNS
-                .split(',')
-                .filter_map(|v| v.trim().parse::<Ipv4Addr>().ok())
-                .collect();
+            return Err(Error::Custom(
+                "AWG config declares no DNS = line: add `DNS = 1.1.1.1, 1.0.0.1` to [Interface]"
+                    .into(),
+            ));
         }
         let dns = dns.into_iter().collect();
 
@@ -938,12 +938,11 @@ mod tests {
         assert!(err.to_string().contains("u16 range"), "err: {err}");
     }
 
-    /// A config file without `DNS =` must still produce the default resolver
-    /// pair: an empty list registered the node with `dns: []` and pool
-    /// comparison marked it degraded on every fnode restart.
+    /// A config file without `DNS =` must be rejected: defaulting it hid a
+    /// broken node config (clients got an empty resolver list).
     #[test]
-    fn from_file_without_dns_defaults_to_tunnel_dns() {
-        let path = std::env::temp_dir().join("fcore-awg-dns-default-test.conf");
+    fn from_file_without_dns_is_rejected() {
+        let path = std::env::temp_dir().join("fcore-awg-dns-required-test.conf");
         std::fs::write(
             &path,
             "[Interface]\n\
@@ -956,11 +955,32 @@ mod tests {
         let cfg = AmneziaWgServerConfig::from_file(path.to_str().unwrap()).unwrap();
         std::fs::remove_file(&path).ok();
 
+        let err = AmneziaWgSettings::try_from(cfg)
+            .err()
+            .expect("config without DNS must be rejected");
+        assert!(err.to_string().contains("DNS"), "err: {err}");
+    }
+
+    /// A declared `DNS =` line is carried into the settings as-is.
+    #[test]
+    fn from_file_with_dns_keeps_resolvers() {
+        let path = std::env::temp_dir().join("fcore-awg-dns-declared-test.conf");
+        std::fs::write(
+            &path,
+            "[Interface]\n\
+             PrivateKey = priv\n\
+             Address = 10.88.0.1/16\n\
+             ListenPort = 443\n\
+             DNS = 1.1.1.1, 1.0.0.1\n",
+        )
+        .unwrap();
+
+        let cfg = AmneziaWgServerConfig::from_file(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).ok();
+
         let settings = AmneziaWgSettings::try_from(cfg).unwrap();
-        let expected: Vec<std::net::Ipv4Addr> = DEFAULT_TUNNEL_DNS
-            .split(',')
-            .map(|v| v.trim().parse().unwrap())
-            .collect();
+        let expected: Vec<std::net::Ipv4Addr> =
+            vec!["1.1.1.1".parse().unwrap(), "1.0.0.1".parse().unwrap()];
         assert_eq!(settings.interface.dns, expected);
     }
 }
