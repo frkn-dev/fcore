@@ -2035,52 +2035,99 @@ where
     S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq,
     Connection: From<C>,
 {
-    let mem = memory.memory.read().await;
-    if mem.subscriptions.find_by_id(&req.subscription_id).is_none() {
+    // Two sources, because two worlds serve the same account: legacy
+    // connections (v1) and grants (v2 peers / lite). A v2 subscription has no
+    // connections at all, so a connections-only walk hands the cabinet an
+    // empty selector and the owner cannot share anything.
+    let (exists, conn_by_env) = {
+        let mem = memory.memory.read().await;
+        let exists = mem.subscriptions.find_by_id(&req.subscription_id).is_some();
+        let mut by_env: Vec<(fcore::Env, Vec<fcore::Tag>)> = Vec::new();
+        for (conn_id, conn) in mem
+            .connections
+            .get_by_subscription_id(&req.subscription_id)
+            .unwrap_or_default()
+        {
+            if conn.get_deleted() || is_share_connection(&mem.share_conns, &conn_id) {
+                continue;
+            }
+            if !main_feed_connection_visible(&mem.main_feed_excluded_conns, &conn_id, true) {
+                continue;
+            }
+            let env = conn.get_env();
+            let proto = conn.get_proto().proto();
+            match by_env.iter_mut().find(|(e, _)| *e == env) {
+                Some((_, protos)) => {
+                    if !protos.contains(&proto) {
+                        protos.push(proto);
+                    }
+                }
+                None => by_env.push((env, vec![proto])),
+            }
+        }
+        (exists, by_env)
+    };
+    if !exists {
         return Ok(http::not_found("subscription_not_found").into_response());
     }
 
-    // Group the account's own connections by env; share children are other
-    // people's credentials, not the owner's servers.
-    let mut by_env: Vec<(fcore::Env, Vec<fcore::Tag>)> = Vec::new();
-    for (conn_id, conn) in mem
-        .connections
-        .get_by_subscription_id(&req.subscription_id)
-        .unwrap_or_default()
+    // Grants: env + the protocols this account is entitled to inside it. A peer
+    // protocol (`amnezia_peer`) is served by the node's WG/AWG inbound, so the
+    // inbound tag to look for is the card's own tag, not the grant spelling.
+    let grants = memory
+        .db
+        .peers()
+        .grants(req.subscription_id)
+        .await
+        .unwrap_or_default();
+    let now = Utc::now();
+    let mut by_env = conn_by_env;
+    for grant in grants
+        .iter()
+        .filter(|g| g.expires_at.is_none_or(|at| at > now))
     {
-        if conn.get_deleted() || is_share_connection(&mem.share_conns, &conn_id) {
+        let tags: Vec<fcore::Tag> = grant
+            .protos
+            .iter()
+            .filter_map(|p| super::peers::CardProto::from_tag(*p).map(|c| c.tag()))
+            .collect();
+        if tags.is_empty() {
             continue;
         }
-        if !main_feed_connection_visible(&mem.main_feed_excluded_conns, &conn_id, true) {
-            continue;
-        }
-        let env = conn.get_env();
-        let proto = conn.get_proto().proto();
-        match by_env.iter_mut().find(|(e, _)| *e == env) {
+        match by_env.iter_mut().find(|(e, _)| *e == grant.env) {
             Some((_, protos)) => {
-                if !protos.contains(&proto) {
-                    protos.push(proto);
+                for tag in tags {
+                    if !protos.contains(&tag) {
+                        protos.push(tag);
+                    }
                 }
             }
-            None => by_env.push((env, vec![proto])),
+            None => by_env.push((grant.env.clone(), tags)),
         }
     }
 
-    let mut envs: Vec<(fcore::Env, &'static str, usize)> = by_env
-        .into_iter()
-        .map(|(env, protos)| {
-            let servers = mem
-                .nodes
-                .get_by_env(&env)
-                .unwrap_or_default()
-                .iter()
-                .filter(|n| n.status == NodeStatus::Online)
-                .filter(|n| n.inbounds.values().any(|i| protos.contains(&i.tag)))
-                .count();
-            let kind = segment_kind(&env);
-            (env, kind, servers)
-        })
-        .collect();
+    let envs: Vec<(fcore::Env, &'static str, usize)> = {
+        let mem = memory.memory.read().await;
+        by_env
+            .into_iter()
+            .map(|(env, protos)| {
+                let servers = mem
+                    .nodes
+                    .get_by_env(&env)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|n| n.status == NodeStatus::Online)
+                    .filter(|n| {
+                        // A peer card is served by the WG/AWG inbound of the
+                        // node, a client-config card by its own tag.
+                        n.inbounds.values().any(|i| protos.contains(&i.tag))
+                    })
+                    .count();
+                let kind = segment_kind(&env);
+                (env, kind, servers)
+            })
+            .collect()
+    };
 
     // Premium and own servers are what a user thinks of first; the shared pool
     // and shards follow. Stable within a kind so the cabinet list does not
@@ -2091,11 +2138,13 @@ where
         "standard" => 2,
         _ => 3,
     };
+    let mut envs = envs;
     envs.sort_by(|a, b| {
         rank(a.1)
             .cmp(&rank(b.1))
             .then_with(|| a.0.as_str().cmp(&b.0.as_str()))
     });
+    envs.dedup_by(|a, b| a.0 == b.0);
 
     let rows: Vec<serde_json::Value> = envs
         .into_iter()

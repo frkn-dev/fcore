@@ -105,6 +105,11 @@ pub struct PeerRow {
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub revoke_reason: Option<String>,
+    /// Set when the tunnel belongs to a share recipient rather than to the
+    /// owner's own device: the `share_tokens.token` it was minted under.
+    /// Revoking the link revokes every peer carrying it, which is what makes
+    /// a revoked link actually cut access.
+    pub share_token: Option<String>,
 }
 
 /// Watermark of the peer traffic persister: how far the peer's traffic has been
@@ -1818,7 +1823,13 @@ impl PgPeers {
 
         client
             .batch_execute(
-                "ALTER TABLE peers ADD COLUMN IF NOT EXISTS pool text;
+                // Share links: a recipient's tunnels carry the token that
+                // minted them, so revoking the link is one UPDATE and the
+                // per-link device cap counts exactly its rows.
+                "ALTER TABLE peers ADD COLUMN IF NOT EXISTS share_token text;
+                 CREATE INDEX IF NOT EXISTS peers_share_token
+                     ON peers (share_token) WHERE share_token IS NOT NULL;
+                 ALTER TABLE peers ADD COLUMN IF NOT EXISTS pool text;
                  CREATE INDEX IF NOT EXISTS peers_pool_live
                      ON peers (env, pool) WHERE revoked_at IS NULL;
                  -- One key per (env, pool) since `POST /v1/peers/prepare`: a
@@ -2214,6 +2225,7 @@ impl PgPeers {
         address: Ipv4Addr,
         pool: Option<&str>,
         label: Option<&str>,
+        share_token: Option<&str>,
     ) -> Result<Option<PeerRow>> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
@@ -2232,8 +2244,9 @@ impl PgPeers {
                     r#"
                     WITH ins AS (
                         INSERT INTO peers
-                            (device_id, subscription_id, env, proto, public_key, address, pool, label)
-                        VALUES ($1, $2, $3, $4, $5, $6::text::cidr, $7, $8)
+                            (device_id, subscription_id, env, proto, public_key, address, pool, label,
+                             share_token)
+                        VALUES ($1, $2, $3, $4, $5, $6::text::cidr, $7, $8, $9)
                         ON CONFLICT DO NOTHING
                         RETURNING *
                     ), mark AS (
@@ -2261,11 +2274,55 @@ impl PgPeers {
                     &host,
                     &pool,
                     &label,
+                    &share_token,
                 ],
             )
             .await?;
 
         Ok(row.as_ref().map(peer_from_row))
+    }
+
+    /// Revokes every live tunnel minted under one share link and returns the
+    /// rows, so the caller can announce the removals to the nodes. This is the
+    /// difference between "the link stopped answering" and "the friend lost
+    /// access": the keys the recipient already has die with these rows.
+    pub async fn revoke_by_share_token(&self, token: &str, reason: &str) -> Result<Vec<PeerRow>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let rows = client
+            .query(
+                &format!(
+                    r#"
+                    UPDATE peers
+                       SET revoked_at = now(), revoke_reason = $2
+                     WHERE share_token = $1 AND revoked_at IS NULL
+                 RETURNING {}
+                    "#,
+                    PEER_COLUMNS
+                ),
+                &[&token, &reason],
+            )
+            .await?;
+
+        Ok(rows.iter().map(peer_from_row).collect())
+    }
+
+    /// How many distinct devices a share link has provisioned — the number the
+    /// link's `max_devices` limit is compared against.
+    pub async fn share_device_count(&self, token: &str) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_one(
+                "SELECT COUNT(DISTINCT device_id) FROM peers \
+                  WHERE share_token = $1 AND revoked_at IS NULL",
+                &[&token],
+            )
+            .await?;
+
+        Ok(row.get(0))
     }
 
     pub async fn revoke_peer(&self, id: Uuid, reason: &str) -> Result<bool> {
@@ -2610,7 +2667,7 @@ impl PgPeers {
 
 const PEER_COLUMNS: &str = "id, device_id, subscription_id, env, proto, public_key, \
                             host(address) AS address, pool, label, created_at, revoked_at, \
-                            revoke_reason";
+                            revoke_reason, share_token";
 
 /// One plan's shard load: live grants on the env and the shard's limit
 /// (`0` = no declared cap).
@@ -2984,6 +3041,7 @@ fn peer_from_row(row: &tokio_postgres::Row) -> PeerRow {
         created_at: row.get("created_at"),
         revoked_at: row.get("revoked_at"),
         revoke_reason: row.get("revoke_reason"),
+        share_token: row.try_get("share_token").unwrap_or(None),
     }
 }
 

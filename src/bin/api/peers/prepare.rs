@@ -275,6 +275,7 @@ mod tests {
             created_at: Utc::now(),
             revoked_at: None,
             revoke_reason: None,
+            share_token: None,
         }
     }
 
@@ -333,6 +334,7 @@ mod tests {
                     created_at: Utc::now(),
                     revoked_at: None,
                     revoke_reason: None,
+                    share_token: None,
                 };
                 state.peers.insert(row.clone());
                 rows.push(row);

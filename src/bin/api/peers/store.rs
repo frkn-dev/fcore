@@ -550,6 +550,7 @@ mod tests {
             created_at: Utc::now(),
             revoked_at: None,
             revoke_reason: None,
+            share_token: None,
         }
     }
 
@@ -967,6 +968,7 @@ mod per_pool_cap_tests {
             created_at: Utc::now(),
             revoked_at: None,
             revoke_reason: None,
+            share_token: None,
         }
     }
 
