@@ -863,7 +863,22 @@ where
 
             for (token, sub_id, reason) in to_suspend {
                 match self.sync.db.share().suspend(&token, &now, reason).await {
-                    Ok(true) => info!("share tick: suspended {} of {} ({})", token, sub_id, reason),
+                    Ok(true) => {
+                        info!("share tick: suspended {} of {} ({})", token, sub_id, reason);
+                        // Suspending must stop the traffic, not just the answer:
+                        // the tunnels the link minted live on the nodes until
+                        // they are revoked here. The app re-mints them on the
+                        // next prepare once the link is restored.
+                        let dropped =
+                            crate::http::handlers::peers::revoke_share_peers(&self.sync, &token, reason)
+                                .await;
+                        if dropped > 0 {
+                            info!(
+                                "share tick: {} recipient tunnel(s) of {} revoked",
+                                dropped, token
+                            );
+                        }
+                    }
                     Ok(false) => {}
                     Err(e) => error!("share tick: suspend {} failed: {}", token, e),
                 }
@@ -1411,6 +1426,17 @@ where
                 mem.subscriptions
                     .iter()
                     .filter(|(_, sub)| sub.plan_kind() == PlanKind::Lite)
+                    // Same rule as the traffic enforcer above: a live Standard
+                    // grant makes the account Standard for its term, even when
+                    // the row still reads `lite` from the pack it started on.
+                    // Without this the limiter re-issues the v1 tunnel of a
+                    // paying customer every tick.
+                    .filter(|(sub_id, _)| {
+                        !crate::plans::holds_live_standard(
+                            &mem.peers_state.access.of_sub(sub_id),
+                            chrono::Utc::now(),
+                        )
+                    })
                     .flat_map(|(sub_id, _)| {
                         mem.connections
                             .get_by_subscription_id(sub_id)
@@ -1950,7 +1976,10 @@ where
                     let owner_chat = crate::alerts::personal_owner(&env)
                         .or_else(|| shard_owners.get(&env).copied())
                         .and_then(|sub| owner_chats.get(&sub).cloned());
-                    let quiet = cfg.is_quiet_env(&env);
+                    // Два разных повода молчать: env принадлежит клиенту
+                    // (`quiet_env_prefixes`) или вообще не входит в те, за
+                    // которые мы отвечаем как за продукт (`envs`).
+                    let quiet = cfg.is_quiet_env(&env) || !cfg.env_allowed(&env);
                     let (delivered, route) = if let Some(chat) = owner_chat.as_deref() {
                         let ok =
                             crate::alerts::send_to_telegram_chat(&cfg, &client, chat, &text).await;

@@ -305,6 +305,88 @@ pub(crate) fn segment_kind(env: &fcore::Env) -> &'static str {
     }
 }
 
+/// A live whole-subscription link, as its recipient's request sees it.
+pub(crate) struct ShareAuth {
+    pub token: String,
+    /// Subscription that owns the servers — the recipient's requests act on it.
+    pub owner: uuid::Uuid,
+    /// Segments the link hands out; `None` = every env the owner can serve.
+    pub scope_envs: Option<Vec<fcore::Env>>,
+    pub max_devices: Option<i32>,
+}
+
+impl ShareAuth {
+    /// Whether this link hands out that env. An unscoped link hands out all.
+    pub(crate) fn allows_env(&self, env: &fcore::Env) -> bool {
+        self.scope_envs
+            .as_ref()
+            .is_none_or(|envs| envs.contains(env))
+    }
+}
+
+/// Resolves `auth_data.share_token` for the v2 (peers) surface.
+///
+/// `Ok(None)` when the caller sent no token (the owner's own request).
+/// `Err(reply)` is the uniform answer for a token that is unknown, revoked,
+/// suspended, names a link that is not a whole-subscription one, or whose
+/// owner is no longer active — the recipient must not learn which of those it
+/// was, and must not keep a working link after the owner lapses.
+pub(crate) async fn resolve_share_auth<N, C, S>(
+    memory: &MemSync<N, C, S>,
+    auth_data: Option<&serde_json::Value>,
+) -> Result<Option<ShareAuth>, warp::reply::Response>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations + ConnectionBaseOperations + Sync + Send + Clone + 'static,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static,
+{
+    let Some(raw) = auth_data
+        .and_then(|a| a.get("share_token"))
+        .and_then(|v| v.as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(token) = normalize_share_token(raw) else {
+        return Err(share_not_found());
+    };
+
+    let row = match memory.db.share().get(&token).await {
+        Ok(Some(row)) if row.revoked_at.is_none() && row.suspended_at.is_none() => row,
+        Ok(_) => return Err(share_not_found()),
+        Err(e) => {
+            error!("share auth: token lookup failed: {}", e);
+            return Err(http::internal_error("share lookup failed").into_response());
+        }
+    };
+
+    // Only a whole-subscription link may act on the owner's peers; a single
+    // connection or single region link has its own serving path.
+    if row.kind != SHARE_KIND_ALL {
+        return Err(share_not_found());
+    }
+
+    // Read the owner from the database rather than the mesh: the lookup must
+    // work from handlers whose generic bounds do not carry the mesh traits.
+    let owner_active = memory
+        .db
+        .sub()
+        .find(&row.subscription_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|sub| sub.is_active());
+    if !owner_active {
+        return Err(subscription_expired_response(None));
+    }
+
+    Ok(Some(ShareAuth {
+        token,
+        owner: row.subscription_id,
+        scope_envs: scope_envs_of(&row),
+        max_devices: row.max_devices,
+    }))
+}
+
 // ============================================================================
 // Mint decision (idempotency + limit), extracted for tests
 // ============================================================================
@@ -922,6 +1004,21 @@ where
     if let Err(e) = memory.db.share().revoke(token).await {
         error!("share revoke: update failed for sub {}: {}", sub_id, e);
         return Err(http::internal_error("share revoke failed").into_response());
+    }
+
+    // A whole-subscription link has no child connection: its recipients live
+    // as tunnels tagged with the token. Revoking the link must take those
+    // tunnels down, otherwise the friend keeps the keys it already downloaded.
+    if row.kind == SHARE_KIND_ALL {
+        let revoked =
+            super::peers::revoke_share_peers(memory, token, "share_revoked").await;
+        if revoked > 0 {
+            warn!(
+                "share revoke: {} recipient tunnel(s) of {} dropped",
+                revoked, token
+            );
+        }
+        return Ok(());
     }
 
     // Drop the child connection from the node (ZMQ delete) and from memory.

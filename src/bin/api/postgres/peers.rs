@@ -2325,6 +2325,34 @@ impl PgPeers {
         Ok(row.get(0))
     }
 
+    /// Devices on a share link other than `device_uid` — what the link's
+    /// `max_devices` is compared against when a device comes back: the same
+    /// installation reconnecting must not be counted twice.
+    pub async fn share_device_count_excluding(
+        &self,
+        token: &str,
+        device_uid: Uuid,
+    ) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_one(
+                r#"
+                SELECT COUNT(DISTINCT p.device_id)
+                  FROM peers p
+                  JOIN devices d ON d.id = p.device_id
+                 WHERE p.share_token = $1
+                   AND p.revoked_at IS NULL
+                   AND d.device_uid <> $2
+                "#,
+                &[&token, &device_uid],
+            )
+            .await?;
+
+        Ok(row.get(0))
+    }
+
     pub async fn revoke_peer(&self, id: Uuid, reason: &str) -> Result<bool> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;

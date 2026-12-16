@@ -107,6 +107,9 @@ pub struct PeerCreateRequest {
     pub proto: Option<String>,
     pub public_key: Option<String>,
     pub label: Option<String>,
+    /// A share recipient's link. Absent for the owner's own devices.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
 }
 
 /// `POST /v1/peers/prepare` — provision every peer pool of the grant in one
@@ -120,6 +123,9 @@ pub struct PeerCreateRequest {
 pub struct PeerPrepareRequest {
     pub subscription_id: Uuid,
     pub device_uid: Uuid,
+    /// A share recipient's link. Absent for the owner's own devices.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
     pub public_key: String,
     pub device_name: Option<String>,
     pub platform: Option<String>,
@@ -194,6 +200,10 @@ pub struct DeviceDeleteRequest {
 #[derive(Clone, Debug, Deserialize)]
 pub struct LocationsRequest {
     pub subscription_id: Uuid,
+    /// Set by a share recipient: the whole-subscription link it holds. The
+    /// owner's own requests leave it out.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1686,6 +1696,29 @@ where
             Err(reply) => return reply,
         };
 
+    // A share recipient may only mint inside the segments its link hands out.
+    let share = match super::share::resolve_share_auth(&memory, req.auth_data.as_ref()).await {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    if let Some(auth) = &share {
+        if auth.owner != req.subscription_id || !auth.allows_env(&env) {
+            return refusal_reply(Refusal::PeerNotFound);
+        }
+        if let Some(max) = auth.max_devices {
+            let others = memory
+                .db
+                .peers()
+                .share_device_count_excluding(&auth.token, req.device_uid)
+                .await
+                .unwrap_or(0);
+            if others >= i64::from(max) {
+                return refusal_reply(Refusal::DevicesLimit(i64::from(max)));
+            }
+        }
+    }
+    let share_token = share.as_ref().map(|auth| auth.token.clone());
+
     if let Some(key) = req.public_key.as_deref() {
         if !peers::is_valid_public_key(key) {
             return refusal_reply(Refusal::BadPublicKey);
@@ -1900,8 +1933,8 @@ where
                 address,
                 pool.as_deref(),
                 req.label.as_deref(),
-                // Owner's own device: not minted under a share link.
-                None,
+                // A recipient's tunnel carries the link that minted it.
+                share_token.as_deref(),
             )
             .await
         {
@@ -1994,6 +2027,29 @@ where
     if !peers::is_valid_public_key(&req.public_key) {
         return refusal_reply(Refusal::BadPublicKey);
     }
+    // A recipient's request acts on the owner's subscription through the link:
+    // its segments are the only ones on offer, and its device cap is the cap.
+    let share = match super::share::resolve_share_auth(&memory, req.auth_data.as_ref()).await {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    if let Some(auth) = &share {
+        if auth.owner != req.subscription_id {
+            return refusal_reply(Refusal::PeerNotFound);
+        }
+        if let Some(max) = auth.max_devices {
+            let others = memory
+                .db
+                .peers()
+                .share_device_count_excluding(&auth.token, req.device_uid)
+                .await
+                .unwrap_or(0);
+            if others >= i64::from(max) {
+                return refusal_reply(Refusal::DevicesLimit(i64::from(max)));
+            }
+        }
+    }
+    let share_token = share.as_ref().map(|auth| auth.token.clone());
 
     // The in-memory map holds live rows only, so a blocked account looks
     // exactly like an id that was never issued. Ask the database before
@@ -2051,6 +2107,13 @@ where
             .into_iter()
             .cloned()
             .collect()
+    };
+    let grants: Vec<AccessRow> = match &share {
+        Some(auth) => grants
+            .into_iter()
+            .filter(|grant| auth.allows_env(&grant.env))
+            .collect(),
+        None => grants,
     };
 
     // `hysteria2`/`vless` cards are built from a connection token that a v2
@@ -2277,8 +2340,9 @@ where
                             next,
                             Some(target.pool.as_str()),
                             None,
-                            // Owner's own device: not minted under a link.
-                            None,
+                            // Owner's own request leaves this empty; a share
+                            // recipient's tunnel carries its link.
+                            share_token.as_deref(),
                         )
                         .await
                     {
@@ -2526,6 +2590,49 @@ where
     }
 }
 
+/// Revokes every live tunnel a share link minted and announces the removals so
+/// the nodes drop the keys. Called when the link itself is revoked: the row is
+/// the link's credential, the tunnels are what actually carries traffic.
+pub(crate) async fn revoke_share_peers<N, C, S>(
+    memory: &MemSync<N, C, S>,
+    token: &str,
+    reason: &str,
+) -> usize
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
+{
+    let rows = match memory.db.peers().revoke_by_share_token(token, reason).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(share_token = %token, error = %e, "share revoke: cannot revoke recipient tunnels");
+            return 0;
+        }
+    };
+    if rows.is_empty() {
+        return 0;
+    }
+
+    {
+        let mut mem = memory.memory.write().await;
+        for row in &rows {
+            mem.peers_state.peers.remove_live(row.id);
+        }
+    }
+    for row in &rows {
+        publish_peer(memory, fcore::Action::Delete, row).await;
+    }
+    rows.len()
+}
+
 /// `POST /v1/peers/delete`
 pub async fn delete_peer_handler<N, C, S>(
     req: PeerDeleteRequest,
@@ -2742,6 +2849,19 @@ where
     S: From<Subscription>,
 {
     let subscription_id = req.subscription_id;
+
+    // A share recipient reads the owner's cards through the link, limited to
+    // the segments the owner ticked. Any other body id is a miss.
+    let share = match super::share::resolve_share_auth(&memory, req.auth_data.as_ref()).await {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    if let Some(auth) = &share {
+        if auth.owner != subscription_id {
+            return refusal_reply(Refusal::PeerNotFound);
+        }
+    }
+
     let db = memory.db.peers();
     let grants: Vec<AccessRow> = {
         let mem = memory.memory.read().await;
@@ -2751,6 +2871,13 @@ where
             .into_iter()
             .cloned()
             .collect()
+    };
+    let grants: Vec<AccessRow> = match &share {
+        Some(auth) => grants
+            .into_iter()
+            .filter(|grant| auth.allows_env(&grant.env))
+            .collect(),
+        None => grants,
     };
 
     let mut access = Vec::with_capacity(grants.len());

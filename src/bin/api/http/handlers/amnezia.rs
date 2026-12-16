@@ -40,6 +40,12 @@ pub struct GatewayServicesRequest {
 pub struct GatewayServicesResponse {
     #[serde(rename = "user_country_code", skip_serializing_if = "Option::is_none")]
     pub user_country_code: Option<String>,
+    /// Which serving scheme this subscription is on (`legacy` connections,
+    /// `peers` cards, `mixed` during a migration). A share recipient needs it
+    /// to know whether to ask for /v1/config or for peer cards — absent means
+    /// "answer of an older api, assume legacy".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
     pub services: Vec<GatewayService>,
 }
 
@@ -1654,9 +1660,31 @@ where
         subscription: GatewaySubscriptionMeta { end_date },
     }];
 
+    // A share recipient has no /cabinet view of the owner, so the scheme has
+    // to travel here: without it the app asks /v1/config for an account that
+    // is served by peer cards and gets nothing.
+    let scheme = match &share_row {
+        Some(row) if row.kind == share::SHARE_KIND_ALL => {
+            let peer_grants = mem.peers_state.access.of_sub(&row.subscription_id);
+            let legacy_conns = conns.as_ref().map(|c| c.len()).unwrap_or(0);
+            Some(
+                if peer_grants.is_empty() {
+                    "legacy"
+                } else if legacy_conns == 0 {
+                    "peers"
+                } else {
+                    "mixed"
+                }
+                .to_string(),
+            )
+        }
+        _ => None,
+    };
+
     Ok(warp::reply::json(&GatewayServicesResponse {
         // No geoip on the gateway yet — better to omit the field than lie.
         user_country_code: None,
+        scheme,
         services,
     })
     .into_response())
@@ -2928,6 +2956,7 @@ mod tests {
 
         let response = GatewayServicesResponse {
             user_country_code: None,
+            scheme: None,
             services: vec![GatewayService {
                 service_type: "amnezia-premium".into(),
                 plan: ACCESS_PLAN.into(),
