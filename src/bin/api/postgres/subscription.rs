@@ -110,10 +110,7 @@ impl PgSubscription {
         let client = manager.get_client().await?;
 
         let row = match client
-            .query_opt(
-                "SELECT gift_days FROM subscriptions WHERE id = $1",
-                &[id],
-            )
+            .query_opt("SELECT gift_days FROM subscriptions WHERE id = $1", &[id])
             .await
         {
             Ok(row) => row,
@@ -514,6 +511,34 @@ impl PgSubscription {
                 RETURNING *
                 "#,
                 &[&server_limit, &user_limit, &now, sub_id],
+            )
+            .await?;
+
+        Ok(Subscription::from(row))
+    }
+
+    /// A Standard purchase buys unlimited traffic for its term, so the
+    /// subscription row must stop reading like the Super Duper pack the buyer
+    /// started from. `plan_kind`/`limit_bytes` are kept in step with the grant;
+    /// otherwise the quota enforcer, the cabinet (`traffic_exhausted`) and the
+    /// report scripts keep treating a paying Standard customer as a metered
+    /// pack. Idempotent, and revives nothing: the grant is untouched.
+    pub async fn promote_to_standard(&self, sub_id: &uuid::Uuid) -> Result<Subscription> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+        let now = chrono::Utc::now();
+
+        let row = client
+            .query_one(
+                r#"
+                UPDATE subscriptions
+                SET plan_kind = 'standard',
+                    limit_bytes = NULL,
+                    updated_at = $1
+                WHERE id = $2
+                RETURNING *
+                "#,
+                &[&now, sub_id],
             )
             .await?;
 

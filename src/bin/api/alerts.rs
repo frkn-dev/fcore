@@ -1703,6 +1703,53 @@ mod tests {
     }
 
     #[test]
+    fn alert_allowlist_keeps_the_product_and_drops_the_rest() {
+        let mut cfg = cfg();
+        cfg.envs = vec![
+            "0001".into(),
+            "0002".into(),
+            "super-duper".into(),
+            "bs0001".into(),
+            "premium".into(),
+            "custompremium".into(),
+        ];
+        // Product: core shards and premium slots.
+        assert!(cfg.env_allowed("0001"));
+        assert!(cfg.env_allowed("0002"));
+        assert!(cfg.env_allowed("super-duper"));
+        assert!(cfg.env_allowed("bs0001"));
+        assert!(cfg.env_allowed("premium0014"));
+        assert!(cfg.env_allowed("premium-prem-nl-03"));
+        assert!(cfg.env_allowed("custompremium26a248937b30"));
+        // Not product: personal machines, test shards, dev, gaming.
+        assert!(!cfg.env_allowed("custompersonal0c2a703a70174c3eb78052004488bcbe"));
+        assert!(!cfg.env_allowed("personal72483aa3a63d4e929e0f06fb49bbd8bb"));
+        assert!(!cfg.env_allowed("dev"));
+        assert!(!cfg.env_allowed("gaming"));
+        assert!(!cfg.env_allowed("9999"));
+        assert!(!cfg.env_allowed("99999"));
+        // Empty allowlist = old behaviour.
+        cfg.envs = vec![];
+        assert!(cfg.env_allowed("gaming"));
+        // An empty prefix must not match everything.
+        cfg.envs = vec!["".into()];
+        assert!(!cfg.env_allowed("gaming"));
+    }
+
+    #[test]
+    fn repeat_ladder_walks_from_an_hour_to_a_day() {
+        let cfg = cfg();
+        // Sent counts: 1st repeat an hour after the first alert, then 6h, 12h,
+        // and 24h forever after, so a node that stays down stops shouting.
+        assert_eq!(cfg.repeat_interval_sec(0), 3600);
+        assert_eq!(cfg.repeat_interval_sec(1), 3600);
+        assert_eq!(cfg.repeat_interval_sec(2), 21600);
+        assert_eq!(cfg.repeat_interval_sec(3), 43200);
+        assert_eq!(cfg.repeat_interval_sec(4), 86400);
+        assert_eq!(cfg.repeat_interval_sec(9), 86400);
+    }
+
+    #[test]
     fn quiet_prefixes_are_configurable() {
         let mut cfg = cfg();
         cfg.quiet_env_prefixes = vec!["custompremium".into()];

@@ -871,7 +871,17 @@ where
             false
         }
     };
-    let traffic_exhausted = plan_kind.to_string() == "lite"
+    // A live Standard grant decides over the legacy row. The customer who
+    // started on Super Duper and later bought Standard keeps `plan_kind=lite`
+    // with the old volume cap on rows written before the promotion fix, and the
+    // cabinet used to tell him his package was spent while the grant ran for
+    // another month.
+    let holds_standard = crate::plans::holds_live_standard(
+        &grants.iter().collect::<Vec<_>>(),
+        Utc::now(),
+    );
+    let traffic_exhausted = !holds_standard
+        && plan_kind.to_string() == "lite"
         && (limit.map(|l| l > 0 && used_bytes >= l).unwrap_or(false) || cut_v1 || cut_v2);
     let mut purchasable = HashMap::new();
     for plan in crate::plans::SELLABLE {
