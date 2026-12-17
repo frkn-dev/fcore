@@ -1890,6 +1890,46 @@ where
             let alive: Vec<uuid::Uuid> = nodes.iter().map(|(id, _, _, _, _)| *id).collect();
             engine.retain_nodes(&alive);
 
+            // Один физический хост держит несколько строк `nodes`: по одной на
+            // порт peers (443/4444), а премиум-машина — по одной на слот. Алерт
+            // «нода молчит» должен уходить один раз на машину, иначе один
+            // упавший хост присылает по письму за каждый порт. Считаем состояние
+            // хоста целиком: свежесть — по самому живому heartbeat, «поднят» —
+            // если хоть одна строка онлайн, а события шлём только по
+            // канонической строке (онлайн, затем свежий heartbeat).
+            let mut host_hb: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+            let mut host_online: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
+            for (id, hostname, _, _, online) in &nodes {
+                if let Some(ms) = self.metrics.get_last_heartbeat(id) {
+                    host_hb
+                        .entry(hostname.clone())
+                        .and_modify(|cur| *cur = (*cur).max(ms))
+                        .or_insert(ms);
+                }
+                host_online
+                    .entry(hostname.clone())
+                    .and_modify(|cur| *cur = *cur || *online)
+                    .or_insert(*online);
+            }
+            let canonical: std::collections::HashMap<String, uuid::Uuid> = {
+                let mut best: std::collections::HashMap<String, (uuid::Uuid, bool, i64)> =
+                    std::collections::HashMap::new();
+                for (id, hostname, _, _, online) in &nodes {
+                    let score = self.metrics.get_last_heartbeat(id).unwrap_or(0);
+                    let cand = (*id, *online, score);
+                    best.entry(hostname.clone())
+                        .and_modify(|cur| {
+                            let better = (cand.1, cand.2) > (cur.1, cur.2);
+                            if better {
+                                *cur = cand;
+                            }
+                        })
+                        .or_insert(cand);
+                }
+                best.into_iter().map(|(h, (id, _, _))| (h, id)).collect()
+            };
+
             // Куда слать алерты по личным нодам: владелец может привязать
             // свой чат, и тогда события по его машинам уходят ему.
             let owner_chats = match self.sync.db.alerts().load_alert_chats().await {
@@ -1916,11 +1956,22 @@ where
             let now_ms = chrono::Utc::now().timestamp_millis();
 
             for (node_id, hostname, env, node_ips, is_online) in nodes {
+                // Вторые и последующие строки одной машины (другой порт peers,
+                // другой слот премиума) не порождают собственных событий: хост
+                // уже представлен канонической строкой.
+                if canonical.get(&hostname).copied() != Some(node_id) {
+                    continue;
+                }
+                let is_online = host_online.get(&hostname).copied().unwrap_or(is_online);
                 // живой heartbeat обновляет карту; иначе берём последний известный
                 if let Some(fresh) = self.metrics.get_last_heartbeat(&node_id) {
                     last_seen.insert(node_id, fresh);
                 }
-                let heartbeat = last_seen.get(&node_id).copied().or_else(|| {
+                let host_beat = host_hb
+                    .get(&hostname)
+                    .copied()
+                    .or_else(|| last_seen.get(&node_id).copied());
+                let heartbeat = host_beat.or_else(|| {
                     // Нода не отчитывалась ни разу: если она не онлайн —
                     // считаем, что молчит с момента старта процесса.
                     if is_online {
@@ -1929,7 +1980,7 @@ where
                         Some(started_ms)
                     }
                 });
-                if heartbeat.is_some() && last_seen.contains_key(&node_id) {
+                if heartbeat.is_some() && host_beat.is_some() {
                     engine.seed(node_id, engine.is_alerted(&node_id));
                 }
 

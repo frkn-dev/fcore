@@ -523,24 +523,44 @@ impl PgSubscription {
     /// otherwise the quota enforcer, the cabinet (`traffic_exhausted`) and the
     /// report scripts keep treating a paying Standard customer as a metered
     /// pack. Idempotent, and revives nothing: the grant is untouched.
+    ///
+    /// A reseller row (`plan_kind = selfhosted`) is left alone: its plan kind is
+    /// what unlocks own nodes and resale, so a Standard purchase on a reseller
+    /// subscription must not demote it. The row comes back unchanged then.
     pub async fn promote_to_standard(&self, sub_id: &uuid::Uuid) -> Result<Subscription> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
         let now = chrono::Utc::now();
 
-        let row = client
-            .query_one(
+        let promoted = client
+            .query_opt(
                 r#"
                 UPDATE subscriptions
                 SET plan_kind = 'standard',
                     limit_bytes = NULL,
                     updated_at = $1
-                WHERE id = $2
+                WHERE id = $2 AND plan_kind <> 'selfhosted'
                 RETURNING *
                 "#,
                 &[&now, sub_id],
             )
             .await?;
+
+        let row = match promoted {
+            Some(row) => row,
+            // Reseller subscription (or a row that vanished): hand back what is
+            // in the database so the caller still refreshes its cache.
+            None => {
+                client
+                    .query_opt("SELECT * FROM subscriptions WHERE id = $1", &[sub_id])
+                    .await?
+                    .ok_or_else(|| {
+                        fcore::error::Error::Custom(format!(
+                            "subscription {sub_id} not found while promoting to standard"
+                        ))
+                    })?
+            }
+        };
 
         Ok(Subscription::from(row))
     }
