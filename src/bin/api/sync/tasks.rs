@@ -710,16 +710,16 @@ where
         // customer, so this is "already covered", not an error.
         if let Some(sub_id) = conn.get_subscription_id() {
             let env = conn.get_env().to_string();
-            let proto = conn.get_proto().proto().to_string();
+            let proto = conn.get_proto().proto();
             match self
                 .db
                 .conn()
-                .live_with_same_proto(conn_id, &sub_id, &env, &proto)
+                .live_with_same_proto(conn_id, &sub_id, &env, proto.clone())
                 .await
             {
                 Ok(Some(live_id)) => {
                     info!(
-                        "Connection {} stays deleted: live connection {} already serves {}/{}/{}",
+                        "Connection {} stays deleted: live connection {} already serves {}/{}/{:?}",
                         conn_id, live_id, sub_id, env, proto
                     );
                     return Ok(Status::DeletedPreviously(*conn_id));

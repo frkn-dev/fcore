@@ -344,7 +344,7 @@ impl PgConn {
         conn_id: &uuid::Uuid,
         subscription_id: &uuid::Uuid,
         env: &str,
-        proto: &str,
+        proto: Tag,
     ) -> Result<Option<uuid::Uuid>> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
@@ -355,7 +355,7 @@ impl PgConn {
                 SELECT id FROM connections
                 WHERE subscription_id = $1
                   AND env = $2
-                  AND proto = $3::proto
+                  AND proto = $3
                   AND is_deleted = false
                   AND id <> $4
                 LIMIT 1
