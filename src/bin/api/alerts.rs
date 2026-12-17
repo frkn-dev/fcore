@@ -104,6 +104,19 @@ pub struct AlertsConfig {
     /// (`subscription_alert_chats`), алерт по его ноде уходит ему, а не нам.
     #[serde(default = "default_quiet_env_prefixes")]
     pub quiet_env_prefixes: Vec<String>,
+    /// Белый список env, по которым вообще стоит будить: перечисляем то, что
+    /// принадлежит продукту (core-шарды и премиум-слоты), а не весь парк.
+    /// Сравнение по префиксу (`0001` ловит `0001`, `premium` — `premium0007`).
+    /// Пустой список — старое поведение, пушим по всем env.
+    #[serde(default)]
+    pub envs: Vec<String>,
+    /// Лестница повторов для ноды, которая всё ещё лежит: первый алерт уходит
+    /// сразу, дальше — не раньше чем через первый интервал, затем следующий и
+    /// так до последнего, который повторяется вечно. По умолчанию
+    /// 1 ч → 6 ч → 12 ч → 24 ч, дальше раз в сутки. Пусто — берётся
+    /// `throttle_sec`.
+    #[serde(default = "default_throttle_schedule")]
+    pub throttle_schedule_sec: Vec<u64>,
     /// Тумблеры каналов. Каналы независимы: работают оба, если оба включены
     /// и настроены.
     #[serde(default = "default_true")]
@@ -157,6 +170,10 @@ fn default_new_node_grace() -> u64 {
 }
 fn default_throttle() -> u64 {
     1800
+}
+/// Лестница повторов по лежащей ноде: 1 ч → 6 ч → 12 ч → 24 ч, дальше 24 ч.
+fn default_throttle_schedule() -> Vec<u64> {
+    vec![3600, 21_600, 43_200, 86_400]
 }
 /// 30 минут: напоминание по всё ещё мёртвой группе без повторов на каждый тик.
 fn default_exit_reminder() -> u64 {
@@ -244,6 +261,8 @@ impl Default for AlertsConfig {
             flap_threshold: default_flap_threshold(),
             telegram_api_base: default_api_base(),
             quiet_env_prefixes: default_quiet_env_prefixes(),
+            envs: Vec::new(),
+            throttle_schedule_sec: default_throttle_schedule(),
             telegram_enabled: true,
             email: None,
         }
@@ -278,6 +297,29 @@ impl AlertsConfig {
         self.quiet_env_prefixes
             .iter()
             .any(|p| !p.is_empty() && env.starts_with(p.as_str()))
+    }
+
+    /// Env вообще входит в те, за которые мы отвечаем как за продукт.
+    /// Пустой список — старое поведение (будим по всем).
+    pub fn env_allowed(&self, env: &str) -> bool {
+        if self.envs.is_empty() {
+            return true;
+        }
+        self.envs
+            .iter()
+            .any(|p| !p.is_empty() && env.starts_with(p.as_str()))
+    }
+
+    /// Через сколько секунд после `sent`-го письма можно писать снова, пока
+    /// нода не поднялась. Первый повтор — через первый интервал лестницы,
+    /// последний элемент повторяется до отбоя.
+    pub fn repeat_interval_sec(&self, sent: u64) -> u64 {
+        if self.throttle_schedule_sec.is_empty() {
+            return self.throttle_sec;
+        }
+        let idx = sent.saturating_sub(1) as usize;
+        let idx = idx.min(self.throttle_schedule_sec.len() - 1);
+        self.throttle_schedule_sec[idx].max(60)
     }
 }
 
@@ -336,6 +378,20 @@ impl AlertKind {
             Self::NodeDiskHigh => "node_disk_high",
             Self::ShardFillHigh => "shard_fill_high",
         }
+    }
+
+    /// Разбор имени правила из `alert_events` обратно в тип.
+    pub fn from_rule(rule: &str) -> Option<Self> {
+        Some(match rule {
+            "node_offline" => Self::NodeOffline,
+            "node_offline_long" => Self::NodeOfflineLong,
+            "node_recovered" => Self::NodeRecovered,
+            "node_flapping" => Self::NodeFlapping,
+            "node_cpu_high" => Self::NodeCpuHigh,
+            "node_disk_high" => Self::NodeDiskHigh,
+            "shard_fill_high" => Self::ShardFillHigh,
+            _ => return None,
+        })
     }
 }
 
@@ -1626,6 +1682,8 @@ mod tests {
             flap_threshold: 3,
             telegram_api_base: default_api_base(),
             quiet_env_prefixes: default_quiet_env_prefixes(),
+            envs: Vec::new(),
+            throttle_schedule_sec: default_throttle_schedule(),
             telegram_enabled: true,
             email: None,
         }

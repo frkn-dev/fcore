@@ -147,6 +147,50 @@ impl PgAlerts {
         Ok(())
     }
 
+    /// Состояние текущего эпизода «нода лежит»: последнее правило, сколько
+    /// писем по нему уже ушло в этом эпизоде и когда было последнее.
+    ///
+    /// Нужно лестнице повторов: она живёт в БД, а не в памяти, иначе каждый
+    /// рестарт api начинал бы считать заново и слал дубли.
+    pub async fn last_offline_state(
+        &self,
+        node_id: uuid::Uuid,
+    ) -> Result<Option<(String, i64, DateTime<Utc>)>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_opt(
+                r#"
+                WITH episode AS (
+                    SELECT coalesce(
+                        (SELECT max(created_at) FROM alert_events
+                          WHERE node_id = $1 AND rule = 'node_recovered'),
+                        'epoch'::timestamptz
+                    ) AS since
+                )
+                SELECT rule, count(*) AS sent, max(created_at) AS last
+                FROM alert_events, episode
+                WHERE node_id = $1
+                  AND rule IN ('node_offline', 'node_offline_long')
+                  AND created_at > episode.since
+                GROUP BY rule
+                ORDER BY max(created_at) DESC
+                LIMIT 1
+                "#,
+                &[&node_id],
+            )
+            .await?;
+
+        Ok(row.map(|r| {
+            (
+                r.get::<_, String>("rule"),
+                r.get::<_, i64>("sent"),
+                r.get::<_, DateTime<Utc>>("last"),
+            )
+        }))
+    }
+
     /// Последние известные heartbeat-ы (для затравки движка после рестарта).
     pub async fn load_heartbeats(&self) -> Result<Vec<(uuid::Uuid, i64)>> {
         let mut manager = self.manager.lock().await;

@@ -1960,6 +1960,27 @@ where
                     fires.push((kind, duration_sec, detail));
                 }
 
+                // Лестница повторов для ноды, которая всё ещё лежит: первый
+                // алерт ушёл из движка, дальше напоминаем по расписанию
+                // (1 ч → 6 ч → 12 ч → 24 ч → раз в сутки). Состояние эпизода
+                // читаем из `alert_events`, поэтому рестарт api не сбрасывает
+                // счётчик и не спамит теми же авариями заново.
+                if !is_online {
+                    match self.sync.db.alerts().last_offline_state(node_id).await {
+                        Ok(Some((rule, sent, last_at))) => {
+                            let wait = cfg.repeat_interval_sec(sent.max(1) as u64);
+                            let elapsed = (chrono::Utc::now() - last_at).num_seconds();
+                            if elapsed >= wait as i64 {
+                                if let Some(kind) = crate::alerts::AlertKind::from_rule(&rule) {
+                                    fires.push((kind, elapsed.max(0), None));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("alerts: repeat state for {hostname}: {e}"),
+                    }
+                }
+
                 for (kind, duration_sec, detail) in fires {
                     let text = crate::alerts::format_message_full(
                         &kind,
@@ -1976,7 +1997,10 @@ where
                     let owner_chat = crate::alerts::personal_owner(&env)
                         .or_else(|| shard_owners.get(&env).copied())
                         .and_then(|sub| owner_chats.get(&sub).cloned());
-                    let quiet = cfg.is_quiet_env(&env);
+                    // Два разных повода молчать: env принадлежит клиенту
+                    // (`quiet_env_prefixes`) или вообще не входит в те, за
+                    // которые мы отвечаем как за продукт (`envs`).
+                    let quiet = cfg.is_quiet_env(&env) || !cfg.env_allowed(&env);
                     let (delivered, route) = if let Some(chat) = owner_chat.as_deref() {
                         let ok =
                             crate::alerts::send_to_telegram_chat(&cfg, &client, chat, &text).await;
