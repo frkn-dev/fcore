@@ -273,8 +273,26 @@ where
     }
 
     let now = Utc::now();
+    // «Прям совсем пизда»: в группе не осталось ни одного живого выхода дольше
+    // `exit_no_exit_sec`, или группа мертва дольше `exit_critical_sec`. Такое
+    // письмо не ждёт dwell — иначе о настоящей аварии узнаёшь через десять
+    // минут, а флап на двадцать секунд по-прежнему молчит.
+    let age_sec = req.duration_sec.max(0) as u64;
+    let no_live_exit = !req.probes.is_empty() && req.probes.iter().all(|p| !p.alive);
+    let critical = event == crate::alerts::ExitEvent::Dead
+        && (age_sec >= alerts.exit_critical_sec
+            || (no_live_exit && age_sec >= alerts.exit_no_exit_sec));
+    let policy = alerts.exit_policy();
     let decision = match dedupe.lock() {
-        Ok(mut d) => d.decide(&group, &node, event, alerts.exit_reminder_sec, now),
+        Ok(mut d) => d.decide(
+            &group,
+            &node,
+            event,
+            req.duration_sec,
+            &policy,
+            critical,
+            now,
+        ),
         Err(_) => crate::alerts::ExitDecision::Send { reminder: false },
     };
 

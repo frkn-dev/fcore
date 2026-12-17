@@ -40,9 +40,22 @@ pub struct AlertsConfig {
     #[serde(default = "default_throttle")]
     pub throttle_sec: u64,
     /// Напоминание о группе выходов, которая всё ещё мертва: не чаще этого
-    /// интервала. Переходы (dead<->degraded<->recovered) шлются сразу, мимо него.
+    /// интервала. Используется, если лестница повторов пуста.
     #[serde(default = "default_exit_reminder")]
     pub exit_reminder_sec: u64,
+    /// Сколько состояние группы выходов должно продержаться, чтобы о нём
+    /// написали. Выход, который падает на 20 секунд и возвращается, — это
+    /// переподнятие туннеля, а не авария: такие флапы живут только в журнале.
+    #[serde(default = "default_exit_dwell")]
+    pub exit_dwell_sec: u64,
+    /// В группе не осталось ни одного живого выхода дольше этого времени —
+    /// это уже не флап: письмо уходит мимо dwell.
+    #[serde(default = "default_exit_no_exit")]
+    pub exit_no_exit_sec: u64,
+    /// Группа мертва дольше этого времени — письмо мимо dwell и дальше
+    /// напоминания раз в час.
+    #[serde(default = "default_exit_critical")]
+    pub exit_critical_sec: u64,
     /// Тишина короче порога офлайна, но длиннее этого значения, считается «миганием».
     #[serde(default = "default_flap_gap")]
     pub flap_gap_sec: u64,
@@ -179,6 +192,18 @@ fn default_throttle_schedule() -> Vec<u64> {
 fn default_exit_reminder() -> u64 {
     1800
 }
+/// 10 минут: столько должна продержаться авария выхода, чтобы стать письмом.
+fn default_exit_dwell() -> u64 {
+    600
+}
+/// 2 минуты без единого живого выхода — трафик группы некуда везти.
+fn default_exit_no_exit() -> u64 {
+    120
+}
+/// 2 часа мёртвой группы — дальше это авария, а не переподнятие туннеля.
+fn default_exit_critical() -> u64 {
+    7200
+}
 fn default_offline_long() -> u64 {
     3600
 }
@@ -233,6 +258,17 @@ fn default_smtp_tls() -> String {
     "starttls".to_string()
 }
 
+impl AlertsConfig {
+    /// Правила exit-алертов: dwell и лестница повторов (та же, что у нод).
+    pub fn exit_policy(&self) -> ExitPolicy<'_> {
+        ExitPolicy {
+            dwell_sec: self.exit_dwell_sec,
+            reminder_sec: self.exit_reminder_sec,
+            ladder: &self.throttle_schedule_sec,
+        }
+    }
+}
+
 impl Default for AlertsConfig {
     fn default() -> Self {
         Self {
@@ -244,6 +280,9 @@ impl Default for AlertsConfig {
             new_node_grace_sec: default_new_node_grace(),
             throttle_sec: default_throttle(),
             exit_reminder_sec: default_exit_reminder(),
+            exit_dwell_sec: default_exit_dwell(),
+            exit_no_exit_sec: default_exit_no_exit(),
+            exit_critical_sec: default_exit_critical(),
             offline_long_sec: default_offline_long(),
             disk_threshold_pct: default_disk_threshold(),
             disk_hold_sec: default_disk_hold(),
@@ -1179,11 +1218,41 @@ pub enum ExitDecision {
 
 #[derive(Debug, Clone)]
 struct ExitTrack {
-    event: ExitEvent,
-    /// Когда последний раз реально ушло письмо (UTC: переживает сид из БД).
+    /// Что watchdog прислал последним (не то, о чём мы написали).
+    observed: ExitEvent,
+    /// Когда это наблюдаемое состояние началось по часам watchdog'а.
+    observed_since: DateTime<Utc>,
+    /// Состояние, о котором ушло письмо. `None` — письма ещё не было.
+    emailed: Option<ExitEvent>,
+    /// Когда ушло последнее письмо (UTC: переживает сид из БД).
     sent_at: DateTime<Utc>,
     /// Начало текущего эпизода (для «мертва N мин»).
     episode_start: DateTime<Utc>,
+    /// Сколько писем ушло в этом эпизоде — индекс лестницы повторов.
+    sent: u64,
+}
+
+/// Правила, по которым exit-событие превращается в письмо.
+///
+/// `dwell_sec` — сколько состояние должно продержаться, чтобы о нём вообще
+/// стоило писать: выход, который падает на 20 секунд и возвращается, — это шум
+/// переподнятия туннеля, а не авария. `ladder` — интервалы напоминаний по
+/// всё ещё мёртвой группе (1 ч → 6 ч → 12 ч → 24 ч → раз в сутки).
+#[derive(Debug, Clone, Copy)]
+pub struct ExitPolicy<'a> {
+    pub dwell_sec: u64,
+    pub reminder_sec: u64,
+    pub ladder: &'a [u64],
+}
+
+impl<'a> ExitPolicy<'a> {
+    fn interval_for(&self, sent: u64) -> u64 {
+        if self.ladder.is_empty() {
+            return self.reminder_sec;
+        }
+        let idx = sent.saturating_sub(1) as usize;
+        self.ladder[idx.min(self.ladder.len() - 1)]
+    }
 }
 
 /// Состояние дедупликации по паре (группа, нода). В памяти процесса; после
@@ -1211,56 +1280,137 @@ impl ExitDedupe {
 
     /// Восстановить состояние из истории: api перезапустился посреди аварии.
     pub fn seed(&mut self, group: &str, node: &str, event: ExitEvent, sent_at: DateTime<Utc>) {
+        let emailed = match event {
+            ExitEvent::Recovered => None,
+            _ => Some(event),
+        };
         self.map.insert(
             (group.to_string(), node.to_string()),
             ExitTrack {
-                event,
+                observed: event,
+                observed_since: sent_at,
+                emailed,
                 sent_at,
                 episode_start: sent_at,
+                sent: 1,
             },
         );
     }
 
     /// Одно событие от watchdog'а → одно решение.
+    ///
+    /// `duration_sec` — сколько это состояние длится по мнению watchdog'а: именно
+    /// оно, а не наш собственный таймер, решает, прошёл ли dwell (watchdog
+    /// присылает событие каждые 10 секунд и знает начало). `critical` снимает
+    /// dwell: трафик группы уже некуда везти, и молчать об этом нельзя.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide(
         &mut self,
         group: &str,
         node: &str,
         event: ExitEvent,
-        reminder_sec: u64,
+        duration_sec: i64,
+        policy: &ExitPolicy,
+        critical: bool,
         now: DateTime<Utc>,
     ) -> ExitDecision {
         let key = (group.to_string(), node.to_string());
+        let age = duration_sec.clamp(0, 30 * 86_400) as u64;
+        let started = now - chrono::Duration::seconds(age as i64);
+        // `critical` — авария, о которой нельзя молчать даже при коротком dwell:
+        // в группе не осталось ни одного живого выхода, трафик группы всё ещё
+        // льётся в мёртвый интерфейс, или группа мертва дольше двух часов.
+        let ripe = critical || age >= policy.dwell_sec;
 
-        let Some(track) = self.map.get(&key) else {
+        let Some(track) = self.map.get(&key).cloned() else {
             // «Восстановилось» без открытого эпизода — это не новость и не
             // повод для письма (в том числе сразу после рестарта api).
             if event == ExitEvent::Recovered {
                 return ExitDecision::Suppress("nothing-to-recover");
             }
-            self.store(key, event, now, now);
-            return ExitDecision::Send { reminder: false };
+            let emailed = if ripe { Some(event) } else { None };
+            self.store(
+                key,
+                ExitTrack {
+                    observed: event,
+                    observed_since: started,
+                    emailed,
+                    sent_at: now,
+                    episode_start: started,
+                    sent: if ripe { 1 } else { 0 },
+                },
+            );
+            return if ripe {
+                ExitDecision::Send { reminder: false }
+            } else {
+                ExitDecision::Suppress("flap")
+            };
         };
 
-        if track.event == event {
-            let age = (now - track.sent_at).num_seconds().max(0) as u64;
-            if age < reminder_sec {
+        let mut track = track;
+
+        if track.observed != event {
+            track.observed = event;
+            track.observed_since = started;
+
+            if event == ExitEvent::Recovered {
+                // Отбой пишем только если об аварии сообщали: флап, который
+                // письма не породил, не должен породить и «всё хорошо».
+                if track.emailed.is_none() {
+                    self.store(key, track);
+                    return ExitDecision::Suppress("nothing-to-recover");
+                }
+                track.emailed = Some(ExitEvent::Recovered);
+                track.sent_at = now;
+                track.sent = 1;
+                track.episode_start = started;
+                self.store(key, track);
+                return ExitDecision::Send { reminder: false };
+            }
+
+            // Ухудшение или смена состояния: письмо, если состояние уже
+            // продержалось dwell.
+            if !ripe {
+                self.store(key, track);
+                return ExitDecision::Suppress("flap");
+            }
+            track.emailed = Some(event);
+            track.sent_at = now;
+            track.sent = 1;
+            track.episode_start = started;
+            self.store(key, track);
+            return ExitDecision::Send { reminder: false };
+        }
+
+        // То же состояние, что и в прошлый раз.
+        if track.emailed == Some(event) {
+            if event == ExitEvent::Recovered {
+                // «Всё хорошо» второй раз подряд — не новость.
+                self.store(key, track);
                 return ExitDecision::Suppress("repeat");
             }
-            let start = track.episode_start;
-            self.store(key, event, now, start);
+            let wait = policy.interval_for(track.sent);
+            if ((now - track.sent_at).num_seconds().max(0) as u64) < wait {
+                self.store(key, track);
+                return ExitDecision::Suppress("repeat");
+            }
+            track.sent += 1;
+            track.sent_at = now;
+            self.store(key, track);
             return ExitDecision::Send { reminder: true };
         }
 
-        // Переход состояния: dead -> degraded (стало легче) и degraded -> dead
-        // (стало хуже) одинаково важны, поэтому троттл не применяется.
-        let start = if event == ExitEvent::Recovered {
-            track.episode_start
-        } else {
-            now
-        };
-        self.store(key, event, now, start);
-        ExitDecision::Send { reminder: false }
+        // Состояние то же, но письма ещё не было — ждали dwell.
+        if ripe {
+            track.emailed = Some(event);
+            track.sent_at = now;
+            track.sent = 1;
+            track.episode_start = started;
+            self.store(key, track);
+            return ExitDecision::Send { reminder: false };
+        }
+        self.store(key, track);
+        ExitDecision::Suppress("flap")
     }
 
     /// Сколько длится текущий эпизод — для строки «мертва N мин» на отбое.
@@ -1273,19 +1423,15 @@ impl ExitDedupe {
     /// Доставка не удалась (SMTP лежит, канал отвалился): следующее событие
     /// должно попробовать снова сразу, а не через полный интервал напоминания.
     /// Эпизод при этом не начинается заново.
-    pub fn delivery_failed(&mut self, group: &str, node: &str, reminder_sec: u64) {
+    pub fn delivery_failed(&mut self, group: &str, node: &str, _reminder_sec: u64) {
         if let Some(track) = self.map.get_mut(&(group.to_string(), node.to_string())) {
-            track.sent_at -= chrono::Duration::seconds(reminder_sec.min(86_400) as i64);
+            // Письма не было: следующий тик попробует снова.
+            track.emailed = None;
+            track.sent = 0;
         }
     }
 
-    fn store(
-        &mut self,
-        key: (String, String),
-        event: ExitEvent,
-        sent_at: DateTime<Utc>,
-        episode_start: DateTime<Utc>,
-    ) {
+    fn store(&mut self, key: (String, String), track: ExitTrack) {
         if self.map.len() >= self.cap && !self.map.contains_key(&key) {
             // Самая старая пара уходит: она всё равно напишет переход заново.
             if let Some(oldest) = self
@@ -1297,14 +1443,7 @@ impl ExitDedupe {
                 self.map.remove(&oldest);
             }
         }
-        self.map.insert(
-            key,
-            ExitTrack {
-                event,
-                sent_at,
-                episode_start,
-            },
-        );
+        self.map.insert(key, track);
     }
 }
 
@@ -1665,6 +1804,9 @@ mod tests {
             new_node_grace_sec: 0,
             throttle_sec: 1800,
             exit_reminder_sec: default_exit_reminder(),
+            exit_dwell_sec: default_exit_dwell(),
+            exit_no_exit_sec: default_exit_no_exit(),
+            exit_critical_sec: default_exit_critical(),
             offline_long_sec: 3600,
             disk_threshold_pct: 90.0,
             disk_hold_sec: 900,
@@ -2276,128 +2418,196 @@ mod tests {
         }
     }
 
+    fn exit_policy() -> ExitPolicy<'static> {
+        ExitPolicy {
+            dwell_sec: 600,
+            reminder_sec: 1800,
+            ladder: &[3600, 21_600, 43_200, 86_400],
+        }
+    }
+
     #[test]
-    fn exit_dedupe_fires_on_transitions_and_reminds_every_30_min() {
+    fn exit_dedupe_keeps_short_flaps_in_the_log() {
         let mut d = ExitDedupe::new();
+        let policy = exit_policy();
         let t0 = Utc::now();
 
-        // Первое «мёртво» — письмо.
+        // Выход упал на 20 секунд: это переподнятие туннеля, а не авария.
         assert_eq!(
-            d.decide("ru", "sh-0001-nl02", ExitEvent::Dead, 1800, t0),
+            d.decide("gov", "sh-0001-nl01", ExitEvent::Dead, 20, &policy, false, t0),
+            ExitDecision::Suppress("flap")
+        );
+        // Вернулся через 20 секунд — письма об аварии не было, отбоя тоже нет.
+        assert_eq!(
+            d.decide(
+                "gov",
+                "sh-0001-nl01",
+                ExitEvent::Recovered,
+                20,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(20)
+            ),
+            ExitDecision::Suppress("nothing-to-recover")
+        );
+        // И снова упал на 20 секунд — по-прежнему тишина.
+        assert_eq!(
+            d.decide(
+                "gov",
+                "sh-0001-nl01",
+                ExitEvent::Dead,
+                20,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(40)
+            ),
+            ExitDecision::Suppress("flap")
+        );
+    }
+
+    #[test]
+    fn exit_dedupe_fires_after_dwell_and_reminds_on_the_ladder() {
+        let mut d = ExitDedupe::new();
+        let policy = exit_policy();
+        let t0 = Utc::now();
+
+        // Десять минут мёртвой группы — вот это уже письмо.
+        assert_eq!(
+            d.decide("ru", "sh-0001-nl02", ExitEvent::Dead, 600, &policy, false, t0),
             ExitDecision::Send { reminder: false }
         );
-        // Тик watchdog'а через 10 с повторяет то же состояние — тишина.
+        // Тик watchdog'а через 10 секунд — тишина.
         assert_eq!(
             d.decide(
                 "ru",
                 "sh-0001-nl02",
                 ExitEvent::Dead,
-                1800,
+                610,
+                &policy,
+                false,
                 t0 + chrono::Duration::seconds(10)
             ),
             ExitDecision::Suppress("repeat")
         );
-        // Через 29 минут — всё ещё тишина, на 30-й минуте — напоминание.
+        // Час спустя — первое напоминание.
         assert_eq!(
             d.decide(
                 "ru",
                 "sh-0001-nl02",
                 ExitEvent::Dead,
-                1800,
-                t0 + chrono::Duration::seconds(1790)
-            ),
-            ExitDecision::Suppress("repeat")
-        );
-        assert_eq!(
-            d.decide(
-                "ru",
-                "sh-0001-nl02",
-                ExitEvent::Dead,
-                1800,
-                t0 + chrono::Duration::seconds(1801)
+                4200,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(3601)
             ),
             ExitDecision::Send { reminder: true }
         );
-        // Отбой — сразу, мимо троттла, и эпизод при этом закрывается.
+        // Через два часа — ещё нет (следующая ступень 6 ч).
         assert_eq!(
             d.decide(
                 "ru",
                 "sh-0001-nl02",
+                ExitEvent::Dead,
+                7800,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(7200)
+            ),
+            ExitDecision::Suppress("repeat")
+        );
+        // Через семь часов — вторая ступень.
+        assert_eq!(
+            d.decide(
+                "ru",
+                "sh-0001-nl02",
+                ExitEvent::Dead,
+                25_200,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(25_201)
+            ),
+            ExitDecision::Send { reminder: true }
+        );
+    }
+
+    #[test]
+    fn exit_dedupe_recovery_only_after_an_emailed_outage() {
+        let mut d = ExitDedupe::new();
+        let policy = exit_policy();
+        let t0 = Utc::now();
+
+        assert_eq!(
+            d.decide("ai", "sh-0001-nl01", ExitEvent::Dead, 900, &policy, false, t0),
+            ExitDecision::Send { reminder: false }
+        );
+        // Отбой — сразу: об аварии писали, о возврате надо написать тоже.
+        assert_eq!(
+            d.decide(
+                "ai",
+                "sh-0001-nl01",
                 ExitEvent::Recovered,
-                1800,
-                t0 + chrono::Duration::seconds(1805)
+                30,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(930)
             ),
             ExitDecision::Send { reminder: false }
         );
-        // «Восстановилось» второй раз подряд — уже не новость.
+        // «Всё хорошо» второй раз подряд — не новость.
         assert_eq!(
             d.decide(
-                "ru",
-                "sh-0001-nl02",
+                "ai",
+                "sh-0001-nl01",
                 ExitEvent::Recovered,
-                1800,
-                t0 + chrono::Duration::seconds(1810)
+                40,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(940)
             ),
             ExitDecision::Suppress("repeat")
         );
     }
 
     #[test]
-    fn exit_dedupe_alerts_again_right_after_recovery() {
+    fn exit_dedupe_critical_bypasses_the_dwell() {
         let mut d = ExitDedupe::new();
+        let policy = exit_policy();
         let t0 = Utc::now();
-        assert!(matches!(
-            d.decide("ai", "sh-0001-nl01", ExitEvent::Dead, 1800, t0),
-            ExitDecision::Send { .. }
-        ));
-        assert!(matches!(
-            d.decide(
-                "ai",
-                "sh-0001-nl01",
-                ExitEvent::Recovered,
-                1800,
-                t0 + chrono::Duration::seconds(60)
-            ),
-            ExitDecision::Send { .. }
-        ));
-        // Вторая авария через минуту — это новый эпизод, а не «повтор».
+        // Живых выходов нет уже две минуты: молчать нельзя, хотя dwell 10 минут.
         assert_eq!(
-            d.decide(
-                "ai",
-                "sh-0001-nl01",
-                ExitEvent::Dead,
-                1800,
-                t0 + chrono::Duration::seconds(120)
-            ),
+            d.decide("gov", "sh-0001-nl01", ExitEvent::Dead, 120, &policy, true, t0),
             ExitDecision::Send { reminder: false }
         );
     }
 
     #[test]
-    fn exit_dedupe_is_per_group_and_node_and_recovers_without_history() {
+    fn exit_dedupe_is_per_group_and_node() {
         let mut d = ExitDedupe::new();
+        let policy = exit_policy();
         let t0 = Utc::now();
         // Отбой без открытого эпизода (рестарт api, неудачный деплой) — молчим.
         assert_eq!(
-            d.decide("gov", "sh-0001-nl01", ExitEvent::Recovered, 1800, t0),
+            d.decide("gov", "sh-0001-nl01", ExitEvent::Recovered, 20, &policy, false, t0),
             ExitDecision::Suppress("nothing-to-recover")
         );
         // Та же группа на другой ноде — отдельное состояние.
         assert!(matches!(
-            d.decide("ru", "sh-0001-nl01", ExitEvent::Degraded, 1800, t0),
+            d.decide("ru", "sh-0001-nl01", ExitEvent::Degraded, 900, &policy, false, t0),
             ExitDecision::Send { .. }
         ));
         assert!(matches!(
-            d.decide("ru", "sh-0001-nl02", ExitEvent::Degraded, 1800, t0),
+            d.decide("ru", "sh-0001-nl02", ExitEvent::Degraded, 900, &policy, false, t0),
             ExitDecision::Send { .. }
         ));
-        // Ужесточение degraded -> dead на той же паре — письмо сразу.
+        // Ужесточение degraded -> dead на той же паре — письмо.
         assert!(matches!(
             d.decide(
                 "ru",
                 "sh-0001-nl01",
                 ExitEvent::Dead,
-                1800,
+                900,
+                &policy,
+                false,
                 t0 + chrono::Duration::seconds(20)
             ),
             ExitDecision::Send { .. }
@@ -2407,9 +2617,10 @@ mod tests {
     #[test]
     fn failed_delivery_is_retried_on_the_next_report() {
         let mut d = ExitDedupe::new();
+        let policy = exit_policy();
         let t0 = Utc::now();
         assert!(matches!(
-            d.decide("ru", "sh-0001-nl01", ExitEvent::Dead, 1800, t0),
+            d.decide("ru", "sh-0001-nl01", ExitEvent::Dead, 900, &policy, false, t0),
             ExitDecision::Send { .. }
         ));
         // SMTP отказал: следующее событие (через тик) должно снова попытаться.
@@ -2419,10 +2630,12 @@ mod tests {
                 "ru",
                 "sh-0001-nl01",
                 ExitEvent::Dead,
-                1800,
+                910,
+                &policy,
+                false,
                 t0 + chrono::Duration::seconds(10)
             ),
-            ExitDecision::Send { reminder: true }
+            ExitDecision::Send { reminder: false }
         );
     }
 
