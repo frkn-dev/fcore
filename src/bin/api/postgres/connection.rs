@@ -333,6 +333,40 @@ impl PgConn {
         Ok(())
     }
 
+    /// A live connection that already covers this `(subscription, env, proto)`.
+    ///
+    /// `connections_single_proto_idx` allows one live row per triple, so a
+    /// soft-deleted row that a newer purchase superseded can never be revived:
+    /// `restore` would hit the index and fail every sync pass. The caller treats
+    /// this as "already served by someone else", not as an error.
+    pub async fn live_with_same_proto(
+        &self,
+        conn_id: &uuid::Uuid,
+        subscription_id: &uuid::Uuid,
+        env: &str,
+        proto: &str,
+    ) -> Result<Option<uuid::Uuid>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_opt(
+                r#"
+                SELECT id FROM connections
+                WHERE subscription_id = $1
+                  AND env = $2
+                  AND proto = $3::proto
+                  AND is_deleted = false
+                  AND id <> $4
+                LIMIT 1
+                "#,
+                &[subscription_id, &env, &proto, conn_id],
+            )
+            .await?;
+
+        Ok(row.map(|r| r.get("id")))
+    }
+
     /// Soft-deletion reasons of all currently deleted connections of a
     /// subscription. The restore flow gates revivals on this.
     pub async fn deleted_reasons_for_subscription(

@@ -664,6 +664,12 @@ where
                         debug!("Connection {} restored", conn_id);
                         Some(conn_id)
                     }
+                    // Superseded by a live row: stays deleted on purpose, the
+                    // customer is served by that one.
+                    Ok(Status::DeletedPreviously(_)) => {
+                        debug!("Connection {} left deleted (superseded)", conn_id);
+                        None
+                    }
                     Ok(status) => {
                         warn!("Connection {} not restored: {:?}", conn_id, status);
                         None
@@ -689,13 +695,42 @@ where
             memory.connections.get(conn_id).cloned()
         };
 
-        let _conn = match current_conn {
+        let conn = match current_conn {
             Some(c) => c,
             None => {
                 warn!("Connection {} not found for restoration", conn_id);
                 return Ok(Status::NotFound(*conn_id));
             }
         };
+
+        // A soft-deleted row can be superseded by a newer live one for the same
+        // (subscription, env, proto) — a re-purchase writes a fresh row and the
+        // old one keeps `is_deleted = true`. Reviving it would violate
+        // `connections_single_proto_idx`, and the live row already serves the
+        // customer, so this is "already covered", not an error.
+        if let Some(sub_id) = conn.get_subscription_id() {
+            let env = conn.get_env().to_string();
+            let proto = conn.get_proto().proto().to_string();
+            match self
+                .db
+                .conn()
+                .live_with_same_proto(conn_id, &sub_id, &env, &proto)
+                .await
+            {
+                Ok(Some(live_id)) => {
+                    info!(
+                        "Connection {} stays deleted: live connection {} already serves {}/{}/{}",
+                        conn_id, live_id, sub_id, env, proto
+                    );
+                    return Ok(Status::DeletedPreviously(*conn_id));
+                }
+                Ok(None) => {}
+                Err(e) => warn!(
+                    "Connection {}: cannot check for a superseding live connection: {}",
+                    conn_id, e
+                ),
+            }
+        }
 
         // Undelete from database first
         if let Err(e) = self.db.conn().restore(conn_id).await {
