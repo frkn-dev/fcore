@@ -132,6 +132,10 @@ impl PgContext {
         PgIap::new(self.manager.clone())
     }
 
+    pub fn referral(&self) -> crate::postgres::referral::PgReferral {
+        crate::postgres::referral::PgReferral::new(self.manager.clone())
+    }
+
     pub fn share(&self) -> PgShare {
         PgShare::new(self.manager.clone())
     }

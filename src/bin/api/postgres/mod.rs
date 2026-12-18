@@ -10,6 +10,7 @@ pub(crate) mod node_access_token;
 pub(crate) mod peers;
 pub(crate) mod pg;
 pub(crate) mod private_feed;
+pub(crate) mod referral;
 pub(crate) mod report;
 pub(crate) mod share;
 pub(crate) mod subscription;

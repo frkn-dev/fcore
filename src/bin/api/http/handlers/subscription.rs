@@ -984,10 +984,21 @@ where
         )));
     };
 
+    // "May this subscription invite?" is answered here, not by mrkting: a
+    // referrer is paid while it holds a live non-trial grant, which a Lite
+    // Super Duper customer does and a trial does not. `expires_at` is NULL for
+    // every Lite pack, so a caller reading only that field would wrongly
+    // refuse the referrers who most often invite.
+    let eligible = matches!(
+        memory.db.referral().ineligibility(sub.id()).await,
+        Ok(None)
+    );
+
     let resp = serde_json::json!({
         "id": sub.id(),
         "refer_code": sub.refer_code(),
         "expires_at": sub.expires_at(),
+        "eligible": eligible,
     });
 
     Ok(Box::new(warp::reply::json(&resp)))
