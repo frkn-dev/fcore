@@ -876,13 +876,18 @@ where
     // with the old volume cap on rows written before the promotion fix, and the
     // cabinet used to tell him his package was spent while the grant ran for
     // another month.
-    let holds_standard = crate::plans::holds_live_standard(
-        &grants.iter().collect::<Vec<_>>(),
-        Utc::now(),
-    );
+    let holds_standard =
+        crate::plans::holds_live_standard(&grants.iter().collect::<Vec<_>>(), Utc::now());
+    // The cap the cabinet shows is the live metered grant's own number; the
+    // row's `limit_bytes` is legacy and can be stale. `plan_kind` is only
+    // consulted for the legacy shape where the subscription has no grants.
+    let live_metered =
+        crate::plans::live_metered_limit(&grants.iter().collect::<Vec<_>>(), Utc::now());
     let traffic_exhausted = !holds_standard
-        && plan_kind.to_string() == "lite"
-        && (limit.map(|l| l > 0 && used_bytes >= l).unwrap_or(false) || cut_v1 || cut_v2);
+        && (live_metered.is_some_and(|limit| limit > 0 && used_bytes >= limit)
+            || (grants.is_empty()
+                && plan_kind.to_string() == "lite"
+                && (limit.map(|l| l > 0 && used_bytes >= l).unwrap_or(false) || cut_v1 || cut_v2)));
     let mut purchasable = HashMap::new();
     for plan in crate::plans::SELLABLE {
         purchasable.insert(

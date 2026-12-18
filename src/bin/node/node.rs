@@ -479,7 +479,20 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
                 // served a subset of the peers until somebody intervened.
                 let mut accepted = true;
                 if settings.snapshot.validate_on_start {
-                    let tags: Vec<Tag> = node.node.inbounds.keys().copied().collect();
+                    // Only tags the api actually tracks belong in the check:
+                    // Hysteria2 authenticates through an external provider and
+                    // Mtproto has no auth provider at all, so neither is in the
+                    // api's connection set. Counting them here made the api
+                    // report 0 against a snapshot holding every h2 client and
+                    // rejected a perfectly good snapshot on every start.
+                    let tags: Vec<Tag> = node
+                        .node
+                        .inbounds
+                        .keys()
+                        .filter(|k| !matches!(k, Tag::Hysteria2))
+                        .filter(|k| !matches!(k, Tag::Mtproto))
+                        .copied()
+                        .collect();
                     match node
                         .connection_counts(
                             settings.api.endpoint.clone(),
@@ -637,7 +650,14 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
                     .keys()
                     .map(|tag| (format!("{tag:?}"), *tag))
                     .collect();
-                let tags: Vec<Tag> = by_name.values().copied().collect();
+                let tags: Vec<Tag> = by_name
+                    .values()
+                    .copied()
+                    // Hysteria2 and Mtproto are not in the api's connection set
+                    // (external auth provider / no auth provider), so asking it
+                    // for their counts always returns 0 and reads as drift.
+                    .filter(|t| !matches!(t, Tag::Hysteria2 | Tag::Mtproto))
+                    .collect();
                 let api_counts = match node
                     .connection_counts(endpoint.clone(), token.clone(), node.node.env.clone(), tags)
                     .await

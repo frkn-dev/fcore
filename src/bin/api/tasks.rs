@@ -869,9 +869,10 @@ where
                         // the tunnels the link minted live on the nodes until
                         // they are revoked here. The app re-mints them on the
                         // next prepare once the link is restored.
-                        let dropped =
-                            crate::http::handlers::peers::revoke_share_peers(&self.sync, &token, reason)
-                                .await;
+                        let dropped = crate::http::handlers::peers::revoke_share_peers(
+                            &self.sync, &token, reason,
+                        )
+                        .await;
                         if dropped > 0 {
                             info!(
                                 "share tick: {} recipient tunnel(s) of {} revoked",
@@ -1289,40 +1290,32 @@ where
             interval.tick().await;
             debug!("Run enforce traffic limits task");
 
-            // Subscriptions with a traffic limit that still have at least one
-            // live connection. With traffic mode off only lite subscriptions
-            // are enforced (legacy). With traffic mode on, subscriptions
-            // whose paid time has expired are enforced too — they live on the
-            // balance; a standard subscription with active paid time is never
-            // limited, even over the limit (the balance is for later).
+            // Subscriptions that still have a live metered grant and at least
+            // one live connection. Entitlement lives in the grants: a Super
+            // Duper quota is enforced wherever it sits, and a subscription that
+            // also holds a live Standard grant (unmetered) is left alone for its
+            // term. `traffic_mode_enabled` no longer decides this — a metered
+            // grant is the same quota in either mode.
             // The live-connection guard doubles as the notification guard: an
             // already-exhausted sub has all connections deleted and must not
             // re-notify every tick.
-            let traffic_mode_enabled = self.settings.service.traffic_mode_enabled;
             let lite_subs: Vec<(uuid::Uuid, i64, Vec<(uuid::Uuid, Connection)>)> = {
                 let mem = self.sync.memory.read().await;
                 let now = chrono::Utc::now();
                 mem.subscriptions
                     .iter()
-                    .filter(|(_, sub)| {
-                        if sub.limit_bytes().is_none() {
-                            return false;
+                    .filter_map(|(sub_id, _sub)| {
+                        // A live metered grant is the only reason to enforce a
+                        // volume cap, and the grant's own number is the cap that
+                        // counts. The row's `plan_kind`/`limit_bytes` are legacy
+                        // and take no part in access. A live Standard/Premium
+                        // grant (unmetered) means the account paid for unlimited
+                        // traffic for its term, so the enforcer leaves it alone.
+                        let grants = mem.peers_state.access.of_sub(sub_id);
+                        let limit = crate::plans::live_metered_limit(&grants, now)?;
+                        if limit <= 0 || crate::plans::holds_live_standard(&grants, now) {
+                            return None;
                         }
-                        sub.plan_kind() == PlanKind::Lite
-                            || (traffic_mode_enabled && sub.time_expired())
-                    })
-                    // A Standard purchase buys unlimited traffic for its term.
-                    // The row can still read `lite` with the old volume cap
-                    // (the buyer started on Super Duper), so the grant is what
-                    // decides — otherwise the enforcer deletes the connections
-                    // he just paid for, every tick.
-                    .filter(|(sub_id, _)| {
-                        !crate::plans::holds_live_standard(
-                            &mem.peers_state.access.of_sub(sub_id),
-                            now,
-                        )
-                    })
-                    .filter_map(|(sub_id, sub)| {
                         let conns: Vec<(uuid::Uuid, Connection)> = mem
                             .connections
                             .get_by_subscription_id(sub_id)
@@ -1338,7 +1331,7 @@ where
                         if conns.is_empty() {
                             None
                         } else {
-                            Some((*sub_id, sub.limit_bytes().unwrap_or_default(), conns))
+                            Some((*sub_id, limit, conns))
                         }
                     })
                     .collect()
@@ -1425,17 +1418,17 @@ where
                 let mem = self.sync.memory.read().await;
                 mem.subscriptions
                     .iter()
-                    .filter(|(_, sub)| sub.plan_kind() == PlanKind::Lite)
-                    // Same rule as the traffic enforcer above: a live Standard
-                    // grant makes the account Standard for its term, even when
-                    // the row still reads `lite` from the pack it started on.
-                    // Without this the limiter re-issues the v1 tunnel of a
-                    // paying customer every tick.
-                    .filter(|(sub_id, _)| {
-                        !crate::plans::holds_live_standard(
-                            &mem.peers_state.access.of_sub(sub_id),
-                            chrono::Utc::now(),
-                        )
+                    .filter(|(sub_id, sub)| {
+                        // Only a live metered grant makes the account a pack
+                        // account: with a live Standard/Premium grant the row's
+                        // old `plan_kind=lite` must not re-issue the tunnel of a
+                        // paying customer, and a metered grant on a row that
+                        // reads `standard` still has to be limited.
+                        let grants = mem.peers_state.access.of_sub(sub_id);
+                        let now = chrono::Utc::now();
+                        crate::plans::live_metered_limit(&grants, now).is_some()
+                            && !crate::plans::holds_live_standard(&grants, now)
+                            && sub.limit_bytes().is_some()
                     })
                     .flat_map(|(sub_id, _)| {
                         mem.connections
@@ -1897,7 +1890,8 @@ where
             // хоста целиком: свежесть — по самому живому heartbeat, «поднят» —
             // если хоть одна строка онлайн, а события шлём только по
             // канонической строке (онлайн, затем свежий heartbeat).
-            let mut host_hb: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+            let mut host_hb: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
             let mut host_online: std::collections::HashMap<String, bool> =
                 std::collections::HashMap::new();
             for (id, hostname, _, _, online) in &nodes {

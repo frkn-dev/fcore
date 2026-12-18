@@ -3590,12 +3590,28 @@ where
     S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
 {
     let mem = memory.memory.try_read().ok()?;
-    mem.peers_state
-        .access
-        .of_sub(subscription_id)
-        .into_iter()
-        .find(|grant| grant.plan.as_deref() == Some(plan))
-        .cloned()
+    let grants = mem.peers_state.access.of_sub(subscription_id);
+    // Access lives in grants and every grant sits on a shard, so "does this
+    // subscription already hold plan X" is answered by the shard's declared
+    // plan — never by `subscriptions.plan_kind`, which is legacy and stays out
+    // of the access path. The legacy label on the grant itself is only a
+    // fallback for a shard with no `env_capacity` row. A subscription can hold
+    // a Standard grant and a Super Duper grant at the same time, which is why
+    // the lookup is by shard and not "the first grant it has".
+    let on_plan = grants
+        .iter()
+        .find(|grant| {
+            mem.peers_state
+                .env_capacity
+                .get(&grant.env)
+                .is_some_and(|capacity| capacity.plan == plan)
+        })
+        .or_else(|| {
+            grants
+                .iter()
+                .find(|grant| grant.plan.as_deref() == Some(plan))
+        });
+    on_plan.map(|grant| (*grant).clone())
 }
 
 /// 503 with the stable code the cabinet and the app switch on, or `None` when
@@ -3988,7 +4004,6 @@ where
                 e
             ),
         }
-
     }
 
     let used = memory

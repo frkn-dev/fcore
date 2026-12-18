@@ -1192,7 +1192,12 @@ where
                 super::peers::renew_grant_access(&memory, subscription_id, expires_at).await;
             }
             if req.gift {
-                if let Err(e) = memory.db.sub().add_gift_days(&subscription_id, req.days).await {
+                if let Err(e) = memory
+                    .db
+                    .sub()
+                    .add_gift_days(&subscription_id, req.days)
+                    .await
+                {
                     error!(
                         "Failed to record gift days for subscription {}: {:?}",
                         subscription_id, e

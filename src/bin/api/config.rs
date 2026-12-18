@@ -274,7 +274,10 @@ pub struct PeersConfig {
 }
 
 fn default_peers_per_device() -> i64 {
-    3
+    // No cap: the per-(device, pool) reading closed a pool after three cards
+    // and a router that keeps a slot per card silently lost its backup. The
+    // shard's address block bounds a device instead.
+    0
 }
 
 fn default_peers_max_per_subscription() -> i64 {

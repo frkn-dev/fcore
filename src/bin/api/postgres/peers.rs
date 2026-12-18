@@ -190,6 +190,16 @@ fn pack_env_predicate(sub: &str, base: &str) -> String {
 ///
 /// A `lite` subscription keeps its whole history (it has always been metered);
 /// a time plan that bought a pack counts from the purchase.
+/// A subscription with no live unmetered grant spends a pack the same way a
+/// `lite` row always has: cumulatively, from the first byte. The moment it holds
+/// a live grant with no volume cap (Standard, Premium), the pack starts
+/// counting from its own purchase instead — otherwise the customer's Standard
+/// traffic would be burned out of a pack he bought separately.
+///
+/// This used to read `subscriptions.plan_kind`, which made a legacy column
+/// decide how much traffic a grant had left. `plan_kind` no longer takes part
+/// in access at all: the grants are the only source of truth, so the test below
+/// asks them.
 fn pack_used_sql(sub: &str, env_pred: &str) -> String {
     format!(
         r#"
@@ -211,8 +221,13 @@ fn pack_used_sql(sub: &str, env_pred: &str) -> String {
         )
         SELECT COALESCE(SUM(
                  CASE
-                   WHEN (SELECT s.plan_kind::text FROM subscriptions s
-                          WHERE s.id = {sub}) = 'lite'
+                   WHEN NOT EXISTS (
+                          SELECT 1 FROM subscription_access u
+                           WHERE u.subscription_id = {sub}
+                             AND u.revoked_at IS NULL
+                             AND (u.expires_at IS NULL OR u.expires_at > now())
+                             AND u.traffic_limit IS NULL
+                        )
                         THEN c.bytes
                    WHEN (SELECT day FROM base) IS NULL THEN c.bytes
                    WHEN c.bucket > (SELECT day FROM base) THEN c.bytes
@@ -246,9 +261,14 @@ fn metered_envs_sql(sub: &str) -> String {
 /// `buckets` must already be narrowed to the env the grant lives in — that
 /// narrowing is the caller's job in SQL (`t.env = g.env`) and the tests below
 /// pin what it means: traffic from any other env is not this pack's.
+///
+/// `no_unmetered_grant` is the SQL's `NOT EXISTS (… traffic_limit IS NULL)`
+/// under a shorter name: it used to be `plan_is_lite`, a read of the legacy
+/// `subscriptions.plan_kind`, which made that column decide how much traffic a
+/// grant had left.
 #[cfg(test)]
 fn pack_used_from_buckets(
-    plan_is_lite: bool,
+    no_unmetered_grant: bool,
     base_day: Option<chrono::NaiveDate>,
     base_bytes: i64,
     buckets: &[(chrono::NaiveDate, i64)],
@@ -256,7 +276,7 @@ fn pack_used_from_buckets(
     buckets
         .iter()
         .map(|(day, bytes)| {
-            if plan_is_lite {
+            if no_unmetered_grant {
                 return *bytes;
             }
             match base_day {
@@ -628,7 +648,35 @@ impl PgPeers {
 
         // A shard serves exactly what its nodes announce; the grant must not
         // name anything else (see `filter_protos_for_env`).
-        let protos: Vec<Tag> = filter_protos_for_env(protos, &env.to_string(), announced);
+        let mut protos: Vec<Tag> = filter_protos_for_env(protos, &env.to_string(), announced);
+
+        // A catalogue entry can name protocols this shard no longer serves —
+        // `[service.lite_enabled_conns] dev` points at an env that has no nodes
+        // at all, so a lite key filtered against a live shard keeps nothing but
+        // its peer tags and the buyer lands on a peer-only grant while everyone
+        // else on that shard has hysteria2 and vless too. The shard's own
+        // announce set is the ground truth: if filtering left no card-bearing
+        // protocol, take what the shard actually serves.
+        if !protos.iter().any(|tag| !tag.is_peer()) {
+            if let Some(served) = announced.get(&env.to_string()) {
+                let mut fallback: Vec<Tag> = served
+                    .iter()
+                    .copied()
+                    .filter(|tag| !tag.is_peer() && !protos.contains(tag))
+                    .collect();
+                fallback.sort_by_key(|tag| tag.to_string());
+                if !fallback.is_empty() {
+                    tracing::warn!(
+                        "grant: catalogue gave no card protocol for env {} (plan {}), \
+                         falling back to the shard's announce set: {:?}",
+                        env,
+                        plan,
+                        fallback
+                    );
+                    protos.extend(fallback);
+                }
+            }
+        }
 
         let row = tx
             .query_one(
@@ -770,9 +818,33 @@ impl PgPeers {
             });
         };
 
-        // Same filter as `assign_grant`: the grant names only what the chosen
-        // shard actually serves.
-        let protos: Vec<Tag> = filter_protos_for_env(protos, &env.to_string(), announced);
+        // Same filter as `assign_grant` — and the same fallback: the catalogue
+        // of the bought plan may name protocols the shard does not serve
+        // (`amnezia_wg` on a shard that only runs h2/vless/peer), and a paid
+        // grant left with one protocol is a thinner product than the one sold.
+        // When the catalogue keeps nothing but peer protocols, take what the
+        // shard actually announces.
+        let mut protos: Vec<Tag> = filter_protos_for_env(protos, &env.to_string(), announced);
+        if !protos.iter().any(|tag| !tag.is_peer()) {
+            if let Some(served) = announced.get(&env.to_string()) {
+                let mut fallback: Vec<Tag> = served
+                    .iter()
+                    .copied()
+                    .filter(|tag| !tag.is_peer() && !protos.contains(tag))
+                    .collect();
+                fallback.sort_by_key(|tag| tag.to_string());
+                if !fallback.is_empty() {
+                    tracing::warn!(
+                        "plan purchase: catalogue gave no card protocol for env {} (plan {}), \
+                         falling back to the shard's announce set: {:?}",
+                        env,
+                        plan,
+                        fallback
+                    );
+                    protos.extend(fallback);
+                }
+            }
+        }
 
         // The row this purchase extends, locked: the term and the quota are
         // computed from it below.
@@ -2328,11 +2400,7 @@ impl PgPeers {
     /// Devices on a share link other than `device_uid` — what the link's
     /// `max_devices` is compared against when a device comes back: the same
     /// installation reconnecting must not be counted twice.
-    pub async fn share_device_count_excluding(
-        &self,
-        token: &str,
-        device_uid: Uuid,
-    ) -> Result<i64> {
+    pub async fn share_device_count_excluding(&self, token: &str, device_uid: Uuid) -> Result<i64> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
 
@@ -2737,16 +2805,25 @@ async fn pick_shard(
     shards: &[(String, i64)],
     spreading: crate::peers::Spreading,
 ) -> Result<Option<String>> {
-    // Sticky first: an existing grant of this plan pins the shard.
+    // Sticky first, but only inside the shards that serve the plan being
+    // bought: a grant of this plan pins its shard, then any live grant of the
+    // subscription on those shards. `plan` is a legacy label on the grant (one
+    // subscription can hold several), but the *shard list* is what the buyer
+    // pays for — a Standard purchase must land on a Standard shard even when
+    // the subscription already holds a Super Duper grant, and a volume top-up
+    // must extend the Super Duper row instead of touching an unmetered one.
+    let envs: Vec<String> = shards.iter().map(|(env, _)| env.clone()).collect();
     let existing = tx
         .query(
             r#"
             SELECT env
             FROM subscription_access
-            WHERE subscription_id = $1 AND plan = $2 AND revoked_at IS NULL
+            WHERE subscription_id = $1 AND revoked_at IS NULL
+              AND env = ANY($3::text[])
+            ORDER BY (plan IS NOT DISTINCT FROM $2) DESC, updated_at DESC
             LIMIT 1
             "#,
-            &[&subscription_id, &plan],
+            &[&subscription_id, &plan, &envs],
         )
         .await?;
 
@@ -2755,8 +2832,7 @@ async fn pick_shard(
     }
 
     // Every candidate's live load in one round trip: the share arithmetic below
-    // needs all of them, and the old per-shard query made this O(shards).
-    let envs: Vec<String> = shards.iter().map(|(env, _)| env.clone()).collect();
+    // needs all of them, and the old per-shard query made it O(shards).
     let load_rows = tx
         .query(
             r#"

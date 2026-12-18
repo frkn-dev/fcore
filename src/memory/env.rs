@@ -414,7 +414,10 @@ mod tests {
         assert!(legacy.is_premium());
         // The legacy short-slot spelling and the numbered dedicated slots
         // follow the same rule.
-        assert!("custompremium-prem02-1".parse::<Env>().unwrap().is_premium());
+        assert!("custompremium-prem02-1"
+            .parse::<Env>()
+            .unwrap()
+            .is_premium());
         assert!("premium0002".parse::<Env>().unwrap().is_premium());
         // Serialization round-trips without a prefix glued on.
         assert_eq!(node.to_string(), "premium-a65e52c6af0e");

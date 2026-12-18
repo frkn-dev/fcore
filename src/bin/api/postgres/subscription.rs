@@ -550,16 +550,14 @@ impl PgSubscription {
             Some(row) => row,
             // Reseller subscription (or a row that vanished): hand back what is
             // in the database so the caller still refreshes its cache.
-            None => {
-                client
-                    .query_opt("SELECT * FROM subscriptions WHERE id = $1", &[sub_id])
-                    .await?
-                    .ok_or_else(|| {
-                        fcore::error::Error::Custom(format!(
-                            "subscription {sub_id} not found while promoting to standard"
-                        ))
-                    })?
-            }
+            None => client
+                .query_opt("SELECT * FROM subscriptions WHERE id = $1", &[sub_id])
+                .await?
+                .ok_or_else(|| {
+                    fcore::error::Error::Custom(format!(
+                        "subscription {sub_id} not found while promoting to standard"
+                    ))
+                })?,
         };
 
         Ok(Subscription::from(row))

@@ -134,15 +134,25 @@ pub fn purchase_terms(
     // away, and an expired grant restarts from today.
     // `try_days`, not `days`: an absurd payload (a year count near i64::MAX)
     // must not panic the request task.
-    let expires_at = match (days, Duration::try_days(days)) {
-        (days, Some(period)) if days > 0 => {
-            let base = match existing_expiry {
-                Some(at) if at > now => at,
-                _ => now,
-            };
-            base.checked_add_signed(period).or(existing_expiry)
+    //
+    // A volume pack bought without a period carries no term of its own: the
+    // `expires_at` it used to inherit meant gigabytes bought on a trial grant
+    // died with the trial a day later, and a pack topped up on a Standard row
+    // expired with the month. The trial's deadline is not what the buyer paid
+    // for. A period that is explicitly sold with the pack is still honoured.
+    let expires_at = if plan == LITE && days == 0 {
+        None
+    } else {
+        match (days, Duration::try_days(days)) {
+            (days, Some(period)) if days > 0 => {
+                let base = match existing_expiry {
+                    Some(at) if at > now => at,
+                    _ => now,
+                };
+                base.checked_add_signed(period).or(existing_expiry)
+            }
+            _ => existing_expiry,
         }
-        _ => existing_expiry,
     };
 
     let traffic_limit = if plan == LITE {
@@ -202,18 +212,35 @@ pub fn grant_is_active(grant: &AccessRow, used_bytes: i64, now: DateTime<Utc>) -
     }
 }
 
-/// Does the subscription hold a live time plan (standard) right now?
+/// Does the subscription hold a live grant with no volume cap (Standard,
+/// Premium, a support grant)?
 ///
-/// The traffic-limit enforcer reads the legacy `subscriptions` row, where a
-/// customer who started on Super Duper and later bought Standard still looks
-/// like `plan_kind=lite` with a 1 GiB cap. Entitlement lives in the grants,
-/// not in that row, so a live Standard grant must stop the enforcer from
-/// deleting the connections he paid for. Standard is sold by time and carries
-/// no traffic limit; `None` there means unlimited.
+/// The traffic-limit enforcer used to read the legacy `subscriptions` row, where
+/// a customer who started on Super Duper and later bought Standard still looked
+/// like `plan_kind=lite` with a 1 GiB cap. Entitlement lives in the grants, not
+/// in that row, so an unmetered live grant must stop the enforcer from deleting
+/// the connections he paid for — whatever its legacy `plan` label says. Standard
+/// is sold by time and carries no traffic limit; a premium or support grant has
+/// none either, and a live one means the account is not on its pack.
 pub fn holds_live_standard(grants: &[&AccessRow], now: DateTime<Utc>) -> bool {
     grants
         .iter()
-        .any(|grant| grant.plan.as_deref() == Some(STANDARD) && grant_is_active(grant, 0, now))
+        .any(|grant| grant.traffic_limit.is_none() && grant_is_active(grant, 0, now))
+}
+
+/// The volume cap of the subscription's live metered grant, if it has one.
+///
+/// Entitlement lives in the grants, not in the `subscriptions` row: a
+/// subscription whose row still says `standard` but which holds a Super Duper
+/// grant is metered, and one whose row says `lite` but which holds a live
+/// Standard grant is not (that case is `holds_live_standard`). The enforcers
+/// ask this instead of `plan_kind`.
+pub fn live_metered_limit(grants: &[&AccessRow], now: DateTime<Utc>) -> Option<i64> {
+    grants
+        .iter()
+        .filter(|grant| grant.traffic_limit.is_some())
+        .find(|grant| grant_is_active(grant, 0, now))
+        .and_then(|grant| grant.traffic_limit)
 }
 
 /// Per-plan view for the cabinet and the app.
@@ -345,6 +372,26 @@ mod tests {
     }
 
     #[test]
+    fn plan_kind_does_not_decide_the_quota() {
+        let now = Utc::now();
+        // A pack grant is the cap, whatever the subscription row says.
+        let pack = grant(LITE, Env::Wl, None, Some(GIB));
+        assert_eq!(live_metered_limit(&[&pack], now), Some(GIB));
+
+        // With a live Standard grant the account bought unlimited traffic for
+        // its term: the enforcer must not treat the leftover pack as the cap.
+        let paid = grant(STANDARD, Env::Ru, Some(now + Duration::days(31)), None);
+        assert!(holds_live_standard(&[&pack, &paid], now));
+        // The pack itself is still the only metered grant, so the number is
+        // known — callers pair this with `holds_live_standard` to skip.
+        assert_eq!(live_metered_limit(&[&pack, &paid], now), Some(GIB));
+
+        // An expired pack enforces nothing.
+        let ran_out = grant(LITE, Env::Wl, Some(now - Duration::days(1)), Some(GIB));
+        assert_eq!(live_metered_limit(&[&ran_out], now), None);
+    }
+
+    #[test]
     fn a_live_standard_grant_protects_a_legacy_lite_row() {
         let now = Utc::now();
         // He bought Standard while his row still says `lite` with 1 GiB:
@@ -419,6 +466,18 @@ mod tests {
         // A period is honoured when one is sold with the plan.
         let with_term = purchase_terms(LITE, 30, Some(GIB), Some((None, None)), now);
         assert_eq!(with_term.expires_at, Some(now + Duration::days(30)));
+
+        // A pack bought without a period drops the term it found: gigabytes
+        // bought during a trial must not die with the trial tomorrow.
+        let during_trial = purchase_terms(
+            LITE,
+            0,
+            Some(5 * GIB),
+            Some((Some(now + Duration::days(1)), Some(GIB))),
+            now,
+        );
+        assert_eq!(during_trial.expires_at, None);
+        assert_eq!(during_trial.traffic_limit, Some(6 * GIB));
     }
 
     #[test]

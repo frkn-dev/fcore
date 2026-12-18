@@ -1010,8 +1010,7 @@ where
     // as tunnels tagged with the token. Revoking the link must take those
     // tunnels down, otherwise the friend keeps the keys it already downloaded.
     if row.kind == SHARE_KIND_ALL {
-        let revoked =
-            super::peers::revoke_share_peers(memory, token, "share_revoked").await;
+        let revoked = super::peers::revoke_share_peers(memory, token, "share_revoked").await;
         if revoked > 0 {
             warn!(
                 "share revoke: {} recipient tunnel(s) of {} dropped",
@@ -2306,7 +2305,10 @@ mod tests {
     #[test]
     fn a_scope_round_trips_through_env_spellings() {
         let scope = scope_envs_of(&all_row(Some(vec![
-            "premium-03", "premium-03", " sf0007 ", "no-such-shape!!",
+            "premium-03",
+            "premium-03",
+            " sf0007 ",
+            "no-such-shape!!",
         ])))
         .expect("scope present");
         assert_eq!(scope.len(), 2);

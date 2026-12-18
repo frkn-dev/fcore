@@ -330,18 +330,18 @@ impl Limits {
 
     /// Overrides from `subscription_limits` win over the deployment defaults;
     /// a zero or missing override means "use the default". A zero deployment
-    /// default (`peers_per_device = 0` in the config) also falls back to the
-    /// constant, so a half-written config cannot refuse every tunnel.
+    /// default (`peers_per_device = 0` in the config) means **no cap**, the
+    /// same reading `max_per_subscription` has always had.
     pub fn resolve(
         defaults: Limits,
         per_device: Option<i64>,
         per_subscription: Option<i64>,
     ) -> Self {
-        let default_per_device = if defaults.per_device > 0 {
-            defaults.per_device
-        } else {
-            Self::DEFAULT_PEERS_PER_DEVICE
-        };
+        // 0 passes through as 0 = uncapped. It used to be replaced by the
+        // constant 3, so the only way to lift the cap was a huge number in the
+        // config — and every operator who wrote the documented `0` still got
+        // the per-pool refusal, which read as "the node is dead".
+        let default_per_device = defaults.per_device.max(0);
         Self {
             per_device: per_device.filter(|v| *v > 0).unwrap_or(default_per_device),
             per_subscription: per_subscription
@@ -353,8 +353,15 @@ impl Limits {
 
     /// Cap of the live tunnels of ONE physical device, counted by its public
     /// key across every subscription and env — not per subscription.
+    ///
+    /// Optional, like the subscription cap: `0` means **no cap**. The cap was
+    /// meant to stop one key from opening tunnels everywhere, but it is counted
+    /// per (env, pool) and the router legitimately keeps a peer per slot on
+    /// every card it tries — so the third card closed the pool and backups
+    /// silently failed with `peers_limit` while the node was healthy. The
+    /// shard's address block is the real bound.
     pub fn check_device_peers(&self, live: i64) -> Result<(), Refusal> {
-        if live >= self.per_device {
+        if self.per_device > 0 && live >= self.per_device {
             return Err(Refusal::PeersLimit(self.per_device));
         }
         Ok(())
@@ -1176,17 +1183,18 @@ mod tests {
             devices_per_subscription: 15,
         };
         assert_eq!(Limits::resolve(wide, None, None), wide);
-        // `peers_per_device = 0` in the config means "default", never "no
-        // tunnels at all": the constant takes over.
+        // `peers_per_device = 0` means NO cap, like `max_per_subscription`:
+        // a router keeps a peer per slot on every card it tries, and a numeric
+        // cap refused the third card with `peers_limit`.
         let zeroed = Limits {
             per_device: 0,
             per_subscription: 45,
             devices_per_subscription: 15,
         };
-        assert_eq!(
-            Limits::resolve(zeroed, None, None).per_device,
-            Limits::DEFAULT_PEERS_PER_DEVICE
-        );
+        assert_eq!(Limits::resolve(zeroed, None, None).per_device, 0);
+        assert!(Limits::resolve(zeroed, None, None)
+            .check_device_peers(99)
+            .is_ok());
     }
 
     #[test]

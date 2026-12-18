@@ -1003,7 +1003,11 @@ impl PgReport {
                     "blocked"
                 } else if distinct_clients >= 5 && fail_count >= 5 && ratio >= 0.8 {
                     "blocked_single_asn"
-                } else if awg && tcp_total >= 2 && tcp_timeouts == tcp_total && udp_noanswer == udp_total {
+                } else if awg
+                    && tcp_total >= 2
+                    && tcp_timeouts == tcp_total
+                    && udp_noanswer == udp_total
+                {
                     "blocked_awg"
                 } else if !awg && fail_count >= 3 && ratio >= 0.8 {
                     "blocked_single_vantage"

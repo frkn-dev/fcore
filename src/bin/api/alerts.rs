@@ -2434,7 +2434,15 @@ mod tests {
 
         // Выход упал на 20 секунд: это переподнятие туннеля, а не авария.
         assert_eq!(
-            d.decide("gov", "sh-0001-nl01", ExitEvent::Dead, 20, &policy, false, t0),
+            d.decide(
+                "gov",
+                "sh-0001-nl01",
+                ExitEvent::Dead,
+                20,
+                &policy,
+                false,
+                t0
+            ),
             ExitDecision::Suppress("flap")
         );
         // Вернулся через 20 секунд — письма об аварии не было, отбоя тоже нет.
@@ -2473,7 +2481,15 @@ mod tests {
 
         // Десять минут мёртвой группы — вот это уже письмо.
         assert_eq!(
-            d.decide("ru", "sh-0001-nl02", ExitEvent::Dead, 600, &policy, false, t0),
+            d.decide(
+                "ru",
+                "sh-0001-nl02",
+                ExitEvent::Dead,
+                600,
+                &policy,
+                false,
+                t0
+            ),
             ExitDecision::Send { reminder: false }
         );
         // Тик watchdog'а через 10 секунд — тишина.
@@ -2537,7 +2553,15 @@ mod tests {
         let t0 = Utc::now();
 
         assert_eq!(
-            d.decide("ai", "sh-0001-nl01", ExitEvent::Dead, 900, &policy, false, t0),
+            d.decide(
+                "ai",
+                "sh-0001-nl01",
+                ExitEvent::Dead,
+                900,
+                &policy,
+                false,
+                t0
+            ),
             ExitDecision::Send { reminder: false }
         );
         // Отбой — сразу: об аварии писали, о возврате надо написать тоже.
@@ -2575,7 +2599,15 @@ mod tests {
         let t0 = Utc::now();
         // Живых выходов нет уже две минуты: молчать нельзя, хотя dwell 10 минут.
         assert_eq!(
-            d.decide("gov", "sh-0001-nl01", ExitEvent::Dead, 120, &policy, true, t0),
+            d.decide(
+                "gov",
+                "sh-0001-nl01",
+                ExitEvent::Dead,
+                120,
+                &policy,
+                true,
+                t0
+            ),
             ExitDecision::Send { reminder: false }
         );
     }
@@ -2587,16 +2619,40 @@ mod tests {
         let t0 = Utc::now();
         // Отбой без открытого эпизода (рестарт api, неудачный деплой) — молчим.
         assert_eq!(
-            d.decide("gov", "sh-0001-nl01", ExitEvent::Recovered, 20, &policy, false, t0),
+            d.decide(
+                "gov",
+                "sh-0001-nl01",
+                ExitEvent::Recovered,
+                20,
+                &policy,
+                false,
+                t0
+            ),
             ExitDecision::Suppress("nothing-to-recover")
         );
         // Та же группа на другой ноде — отдельное состояние.
         assert!(matches!(
-            d.decide("ru", "sh-0001-nl01", ExitEvent::Degraded, 900, &policy, false, t0),
+            d.decide(
+                "ru",
+                "sh-0001-nl01",
+                ExitEvent::Degraded,
+                900,
+                &policy,
+                false,
+                t0
+            ),
             ExitDecision::Send { .. }
         ));
         assert!(matches!(
-            d.decide("ru", "sh-0001-nl02", ExitEvent::Degraded, 900, &policy, false, t0),
+            d.decide(
+                "ru",
+                "sh-0001-nl02",
+                ExitEvent::Degraded,
+                900,
+                &policy,
+                false,
+                t0
+            ),
             ExitDecision::Send { .. }
         ));
         // Ужесточение degraded -> dead на той же паре — письмо.
@@ -2620,7 +2676,15 @@ mod tests {
         let policy = exit_policy();
         let t0 = Utc::now();
         assert!(matches!(
-            d.decide("ru", "sh-0001-nl01", ExitEvent::Dead, 900, &policy, false, t0),
+            d.decide(
+                "ru",
+                "sh-0001-nl01",
+                ExitEvent::Dead,
+                900,
+                &policy,
+                false,
+                t0
+            ),
             ExitDecision::Send { .. }
         ));
         // SMTP отказал: следующее событие (через тик) должно снова попытаться.
