@@ -589,9 +589,16 @@ where
                         }
                     }
                     _ => {
-                        return Err(Error::Custom(
-                            "Is not supported, or built without support the proto".into(),
-                        ))
+                        // A message for a protocol this node does not serve (the
+                        // env broadcast carries every family, and a config
+                        // change may trail its subscription change) is not an
+                        // error: one debug line and done.
+                        tracing::debug!(
+                            "skipping connection {} for unsupported proto {:?}",
+                            msg.conn_id,
+                            msg.tag
+                        );
+                        return Ok(());
                     }
                 }
             }
@@ -672,9 +679,12 @@ where
                     }
 
                     _ => {
-                        return Err(Error::Custom(
-                            "Is not supported, or built without support the proto".into(),
-                        ))
+                        tracing::debug!(
+                            "skipping delete of {} for unsupported proto {:?}",
+                            msg.conn_id,
+                            msg.tag
+                        );
+                        return Ok(());
                     }
                 }
             }

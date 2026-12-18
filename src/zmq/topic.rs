@@ -13,6 +13,15 @@ pub enum Topic {
     Entries,
     Updates(Env),
     Init(uuid::Uuid),
+    /// Connection families: one broadcast per handler a node can hold, so a
+    /// node subscribes exactly to the protocols its build serves. The api
+    /// picks the family by the message tag (`Topic::family_for`); the legacy
+    /// `Updates` env broadcast rides along until every node is upgraded.
+    /// Hysteria2 token conns live on `Auth` and mtproto is retired, so they
+    /// have no family.
+    UpdatesXray(Env),
+    UpdatesWg(Env),
+    UpdatesAwg(Env),
     /// Live peer stream: one env, narrowed to one pool when the node has one.
     ///
     /// The pool is part of the identity of a tunnel on the node (`us` and `eu`
@@ -31,6 +40,9 @@ impl fmt::Display for Topic {
             Self::Metrics => write!(f, "metrics",),
             Self::Entries => write!(f, "entries",),
             Self::Updates(env) => write!(f, "updates-{}", env),
+            Self::UpdatesXray(env) => write!(f, "updates-{}-xray", env),
+            Self::UpdatesWg(env) => write!(f, "updates-{}-wg", env),
+            Self::UpdatesAwg(env) => write!(f, "updates-{}-awg", env),
             Self::Init(uuid) => write!(f, "init-{}", uuid),
             Self::PeersUpdates(env, pool) => write!(f, "{}", peers_topic(env, pool.as_deref())),
             Self::PeersInit(uuid) => write!(f, "peers-init-{}", uuid),
@@ -65,6 +77,17 @@ impl FromStr for Topic {
         }
 
         if let Some(env_str) = s.strip_prefix("updates-") {
+            // Family suffix first: `updates-<env>-xray|wg|awg`. The env name may
+            // contain dashes, so the suffix is stripped before parsing the env.
+            if let Some(env_str) = env_str.strip_suffix("-xray") {
+                return Ok(Topic::UpdatesXray(Env::from_str(env_str)?));
+            }
+            if let Some(env_str) = env_str.strip_suffix("-wg") {
+                return Ok(Topic::UpdatesWg(Env::from_str(env_str)?));
+            }
+            if let Some(env_str) = env_str.strip_suffix("-awg") {
+                return Ok(Topic::UpdatesAwg(Env::from_str(env_str)?));
+            }
             let env = Env::from_str(env_str)?;
             return Ok(Topic::Updates(env));
         }
@@ -135,12 +158,38 @@ impl From<Env> for Topic {
     }
 }
 impl Topic {
+    /// The connection family of a message tag: which broadcast the api must
+    /// publish it to. One family = one handler client a node can hold (xray,
+    /// plain wg, amneziawg); a tag without a family has no per-node consumer
+    /// on the connection plane (hysteria2 rides on `Auth`, mtproto is retired).
+    /// The legacy env-wide `Updates` topic is not returned here: the api keeps
+    /// publishing it separately until every node is upgraded.
+    pub fn family_for(tag: &crate::memory::tag::ProtoTag, env: &Env) -> Option<Topic> {
+        use crate::memory::tag::ProtoTag as Tag;
+        match tag {
+            Tag::VlessTcpReality
+            | Tag::VlessGrpcReality
+            | Tag::VlessXhttpReality
+            | Tag::VlessXhttpCdn
+            | Tag::Vmess
+            | Tag::Shadowsocks => Some(Topic::UpdatesXray(env.clone())),
+            Tag::Wireguard => Some(Topic::UpdatesWg(env.clone())),
+            Tag::AmneziaWg | Tag::AmneziaWgMobile => Some(Topic::UpdatesAwg(env.clone())),
+            Tag::Hysteria2 | Tag::Mtproto => None,
+            // Peers travel on their own topics, never on a connection family.
+            Tag::AmneziaPeer | Tag::WireguardPeer => None,
+        }
+    }
+
     pub fn as_string(&self) -> String {
         match self {
             Topic::Auth => "auth".to_string(),
             Topic::Metrics => "metrics".to_string(),
             Topic::Entries => "entries".to_string(),
             Topic::Updates(s) => format!("updates-{}", s),
+            Topic::UpdatesXray(env) => format!("updates-{}-xray", env),
+            Topic::UpdatesWg(env) => format!("updates-{}-wg", env),
+            Topic::UpdatesAwg(env) => format!("updates-{}-awg", env),
             Topic::Init(s) => format!("init-{}", s),
             Topic::PeersUpdates(env, pool) => peers_topic(env, pool.as_deref()),
             Topic::PeersInit(s) => format!("peers-init-{}", s),
@@ -153,6 +202,9 @@ impl Topic {
             Topic::Metrics => Cow::Borrowed("metrics"),
             Topic::Entries => Cow::Borrowed("entries"),
             Topic::Updates(env) => format!("updates-{}", env).into(),
+            Topic::UpdatesXray(env) => format!("updates-{}-xray", env).into(),
+            Topic::UpdatesWg(env) => format!("updates-{}-wg", env).into(),
+            Topic::UpdatesAwg(env) => format!("updates-{}-awg", env).into(),
             Topic::Init(uuid) => Cow::Owned(format!("init-{}", uuid)),
             Topic::PeersUpdates(env, pool) => Cow::Owned(peers_topic(env, pool.as_deref())),
             Topic::PeersInit(uuid) => Cow::Owned(format!("peers-init-{}", uuid)),
@@ -215,5 +267,58 @@ mod tests {
             Topic::PeersUpdates(env("standard-01"), None),
             "documents why the node must not filter on the parsed parts"
         );
+    }
+
+    #[test]
+    fn family_topics_round_trip() {
+        for (topic, wire) in [
+            (
+                Topic::UpdatesXray(env("production")),
+                "updates-production-xray",
+            ),
+            (Topic::UpdatesWg(env("ru")), "updates-ru-wg"),
+            (Topic::UpdatesAwg(env("0001")), "updates-0001-awg"),
+        ] {
+            assert_eq!(topic.to_string(), wire);
+            assert_eq!(wire.parse::<Topic>().unwrap(), topic);
+        }
+        // The legacy env-wide form still parses and never collides with a
+        // family of an env whose name ends in a suffix.
+        assert_eq!(
+            "updates-ru".parse::<Topic>().unwrap(),
+            Topic::Updates(env("ru"))
+        );
+        assert_eq!(
+            "updates-ru-wg".parse::<Topic>().unwrap(),
+            Topic::UpdatesWg(env("ru")),
+            "an env named 'ru-wg' would be ambiguous; fleet envs do not end in -wg/-awg/-xray"
+        );
+    }
+
+    #[test]
+    fn family_follows_the_handler_client() {
+        use crate::memory::tag::ProtoTag as Tag;
+        let prod = env("production");
+        // xray tags + shadowsocks share the xray family: one handler client.
+        assert_eq!(
+            Topic::family_for(&Tag::VlessXhttpCdn, &prod),
+            Some(Topic::UpdatesXray(prod.clone()))
+        );
+        assert_eq!(
+            Topic::family_for(&Tag::Shadowsocks, &prod),
+            Some(Topic::UpdatesXray(prod.clone()))
+        );
+        // Plain wg and amneziawg are different clients, hence different families.
+        assert_eq!(
+            Topic::family_for(&Tag::Wireguard, &prod),
+            Some(Topic::UpdatesWg(prod.clone()))
+        );
+        assert_eq!(
+            Topic::family_for(&Tag::AmneziaWgMobile, &prod),
+            Some(Topic::UpdatesAwg(prod.clone()))
+        );
+        // Token conns ride on Auth, peers on their own topics.
+        assert_eq!(Topic::family_for(&Tag::Hysteria2, &prod), None);
+        assert_eq!(Topic::family_for(&Tag::AmneziaPeer, &prod), None);
     }
 }

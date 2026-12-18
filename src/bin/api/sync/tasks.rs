@@ -160,13 +160,11 @@ where
     let topic = if conn.get_token().is_some() {
         // H2 token conns stay on Auth; pinning is never exposed for H2.
         Topic::Auth
-    } else if !conn.get_proto().is_mtproto() {
+    } else {
         match pin {
             Some(pin) => Topic::Init(pin),
             None => conn.get_env().into(),
         }
-    } else {
-        conn.get_env().into()
     };
 
     match rkyv::to_bytes::<_, 1024>(&msg) {
@@ -184,6 +182,12 @@ where
             error!("SERIALIZATION ERROR for connection {}: {:?}", conn_id, e);
             return Err(SyncError::RkyvSerialize(e));
         }
+    }
+
+    // A delete without a pin rides the env broadcast; upgraded nodes hear it
+    // on their family topic instead of the legacy one, so both get it.
+    if pin.is_none() && conn.get_token().is_none() {
+        sync.publish_conn_update_broadcast(conn, conn_id).await;
     }
 
     Ok(())
@@ -642,13 +646,11 @@ where
                 // not to the env-wide Updates broadcast.
                 let topic = if conn.get_token().is_some() {
                     Topic::Auth
-                } else if !conn.get_proto().is_mtproto() {
+                } else {
                     match pin {
                         Some(pin) => Topic::Init(pin),
                         None => conn.get_env().into(),
                     }
-                } else {
-                    conn.get_env().into()
                 };
 
                 if let Err(e) = this.publisher.send_binary(&topic, bytes.as_ref()).await {
@@ -657,6 +659,12 @@ where
                         conn_id, topic, e
                     );
                     return None;
+                }
+
+                // An unpinned restore rides the env broadcast; upgraded nodes
+                // hear it on their family topic instead of the legacy one.
+                if pin.is_none() && conn.get_token().is_none() {
+                    this.publish_conn_update_broadcast(&conn, &conn_id).await;
                 }
 
                 match this.restore_connection(&conn_id).await {

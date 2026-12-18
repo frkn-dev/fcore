@@ -476,8 +476,6 @@ where
             let msg = vec![conn.as_create_message(&conn_id)];
             let topic = if conn.get_token().is_some() {
                 Some(Topic::Auth)
-            } else if conn.get_proto().is_mtproto() {
-                None
             } else {
                 Some(conn.get_env().into())
             };
@@ -491,6 +489,12 @@ where
                     }
                 };
                 let _ = memory.publisher.send_binary(&topic, bytes.as_ref()).await;
+            }
+
+            // An unpinned create also rides the env broadcast; upgraded nodes
+            // hear it on their family topic instead of the legacy one.
+            if conn.get_token().is_none() {
+                memory.publish_conn_update_broadcast(&conn, &id).await;
             }
 
             Ok(warp::reply::with_status(

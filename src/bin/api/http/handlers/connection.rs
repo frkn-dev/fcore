@@ -466,8 +466,6 @@ where
             // must go to the pin's Init topic, not the env broadcast.
             let topic = if conn.get_token().is_some() {
                 Some(Topic::Auth)
-            } else if conn.get_proto().is_mtproto() {
-                None
             } else {
                 match node_id {
                     Some(pin) => Some(Topic::Init(pin)),
@@ -477,6 +475,12 @@ where
 
             if let Some(topic) = topic {
                 let _ = memory.publisher.send_binary(&topic, bytes.as_ref()).await;
+            }
+
+            // An unpinned create also rides the env broadcast; upgraded nodes
+            // hear it on their family topic instead of the legacy one.
+            if conn.get_token().is_none() && node_id.is_none() {
+                memory.publish_conn_update_broadcast(&conn, &id).await;
             }
 
             Ok((id, conn))

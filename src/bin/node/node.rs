@@ -368,6 +368,29 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
     // it serves. A config without a pool keeps the env-wide topic and the
     // env-wide snapshot — that is the pre-pool generation.
     let mut topics = vec![topic_updates, topic_init];
+
+    // Connection families follow the handler clients: one family = one client
+    // a node can hold, so a node hears only the protocols its build serves.
+    // The api keeps publishing the legacy env-wide `updates-<env>` too, and
+    // until this node's own generation retires it, the node listens to both —
+    // it filters what it applies anyway, and the family just cuts the noise.
+    // A tag with no client here still gets ERROR-free handling downstream
+    // (handle_message logs it at debug), which covers a config change without
+    // a matching subscription change.
+    let env = settings.node.env.clone();
+    #[cfg(feature = "xray")]
+    if handler_client.is_some() {
+        topics.push(Topic::UpdatesXray(env.clone()));
+    }
+    #[cfg(feature = "wireguard")]
+    if wg_client.is_some() {
+        topics.push(Topic::UpdatesWg(env.clone()));
+    }
+    #[cfg(feature = "amnezia-wg")]
+    if awg_client.is_some() {
+        topics.push(Topic::UpdatesAwg(env.clone()));
+    }
+
     topics.push(Topic::PeersUpdates(
         settings.node.env.clone(),
         settings.node.pool.clone(),
