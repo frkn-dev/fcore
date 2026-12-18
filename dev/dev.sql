@@ -405,3 +405,24 @@ CREATE TABLE IF NOT EXISTS node_access_tokens (
 -- existing translations.
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS pool TEXT;
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS pool_translation JSONB;
+
+-- Referral bonuses (see deploy/migrations/0038_referral_rewards.sql).
+CREATE TABLE IF NOT EXISTS referral_rewards (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tx_id text NOT NULL,
+    ref_code text NOT NULL,
+    referrer_subscription_id uuid NOT NULL,
+    payer_subscription_id uuid NOT NULL,
+    value_bytes bigint NOT NULL,
+    referrer_granted bool NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS referral_rewards_tx_key
+    ON referral_rewards (tx_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS referral_rewards_payer_key
+    ON referral_rewards (payer_subscription_id);
+
+CREATE INDEX IF NOT EXISTS referral_rewards_referrer_idx
+    ON referral_rewards (referrer_subscription_id, created_at DESC);

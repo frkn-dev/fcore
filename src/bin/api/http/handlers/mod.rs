@@ -12,6 +12,7 @@ pub mod peers;
 pub mod premium;
 pub mod premium_inventory;
 pub mod private;
+pub mod referral;
 pub(crate) mod report;
 pub mod score;
 pub mod share;
