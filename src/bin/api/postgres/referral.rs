@@ -97,10 +97,12 @@ impl PgReferral {
             .query_opt(
                 &format!(
                     "SELECT {COLUMNS} FROM referral_rewards \
-                     WHERE tx_id = $1 OR ($2::text IS NOT NULL AND payer_key = $2) \
+                     WHERE tx_id = $1 \
+                        OR ($2::text IS NOT NULL AND payer_key = $2) \
+                        OR ($3::uuid IS NOT NULL AND payer_subscription_id = $3) \
                      ORDER BY (tx_id = $1) DESC, created_at LIMIT 1"
                 ),
-                &[&tx_id, &payer_key],
+                &[&tx_id, &payer_key, &payer_subscription_id],
             )
             .await?;
 
@@ -163,10 +165,12 @@ impl PgReferral {
                     .query_one(
                         &format!(
                             "SELECT {COLUMNS} FROM referral_rewards \
-                             WHERE tx_id = $1 OR ($2::text IS NOT NULL AND payer_key = $2) \
+                             WHERE tx_id = $1 \
+                        OR ($2::text IS NOT NULL AND payer_key = $2) \
+                        OR ($3::uuid IS NOT NULL AND payer_subscription_id = $3) \
                              ORDER BY (tx_id = $1) DESC, created_at LIMIT 1"
                         ),
-                        &[&tx_id, &payer_key],
+                        &[&tx_id, &payer_key, &payer_subscription_id],
                     )
                     .await?;
                 Ok((row_from(&row), false))
