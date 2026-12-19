@@ -1230,6 +1230,221 @@ where
     }
 }
 
+/// Gives the gift its own volume grant when the subscription has no metered one
+/// (an unlimited plan, or no grant at all). Returns the grant's quota.
+///
+/// The plan is `lite`: it is the volume plan, carries no term of its own, and a
+/// gift is a volume, not a subscription extension. Protocols and the shard come
+/// from the same helpers a purchase uses, so the gift is served exactly like
+/// bought traffic.
+async fn grant_gift_grant<N, C, S>(
+    memory: &MemSync<N, C, S>,
+    subscription_id: uuid::Uuid,
+    bytes: i64,
+) -> fcore::Result<Option<i64>>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    Connection: From<C>,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq + From<Subscription>,
+{
+    let plan = crate::plans::LITE;
+    let shards = super::peers::live_shards(memory, plan).await;
+    if shards.is_empty() {
+        tracing::error!(
+            "Gift bytes: no live shard for plan '{}', gift grant not created for {}",
+            plan,
+            subscription_id
+        );
+        return Ok(None);
+    }
+    let announced = super::peers::announced_inbounds(memory).await;
+    // Peer tags only: `assign_grant` extends them with whatever the chosen shard
+    // actually announces, so the gift carries cards without naming protocols a
+    // shard cannot build.
+    let protos = vec![fcore::Tag::AmneziaPeer, fcore::Tag::WireguardPeer];
+    match memory
+        .db
+        .peers()
+        .assign_grant(
+            subscription_id,
+            plan,
+            &protos,
+            "gift",
+            None,
+            Some(bytes),
+            &shards,
+            &announced,
+        )
+        .await
+    {
+        Ok(Some((row, _used, _limit, _overflow))) => {
+            // Write-through: the cabinet reads grants from memory, so a grant
+            // created here must be visible without waiting for a reload.
+            let limit = row.traffic_limit;
+            memory
+                .memory
+                .write()
+                .await
+                .peers_state
+                .access
+                .insert(subscription_id, row);
+            Ok(limit)
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminGiftBytesRequest {
+    /// Gift traffic: folded into the live metered grant, or into a fresh one
+    /// when the subscription has none (unlimited plan or no grant at all).
+    pub bytes: i64,
+}
+
+/// Credit gift traffic to a subscription: the analogue of `extend?gift=true`
+/// for bytes. The receipt (`subscriptions.gift_bytes`) and the quota
+/// (`subscription_access.traffic_limit`) always move together, so the cabinet
+/// never shows a gift the meter does not honour.
+pub async fn admin_api_gift_bytes_handler<N, C, S>(
+    subscription_id: uuid::Uuid,
+    req: AdminGiftBytesRequest,
+    memory: MemSync<N, C, S>,
+    admin_enabled: bool,
+    admin_token: String,
+    auth_header: Option<String>,
+) -> Result<Box<dyn warp::Reply + Send>, warp::Rejection>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    Connection: From<C>,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq + From<Subscription>,
+{
+    if !admin_enabled {
+        return Ok(not_found());
+    }
+    if !check_token(auth_header, &admin_token) {
+        return Ok(unauthorized());
+    }
+
+    if req.bytes <= 0 {
+        return Ok(Box::new(warp::reply::with_status(
+            warp::reply::json(
+                &serde_json::json!({"status": 400, "message": "bytes must be greater than 0"}),
+            ),
+            StatusCode::BAD_REQUEST,
+        )));
+    }
+
+    // A live grant the gift can be added to: metered ones only, because an
+    // unlimited grant has no quota to raise.
+    let target = match memory.db.peers().grants(subscription_id).await {
+        Ok(grants) => {
+            let refs: Vec<&crate::postgres::peers::AccessRow> = grants.iter().collect();
+            crate::plans::live_metered_grant(&refs, chrono::Utc::now()).cloned()
+        }
+        Err(e) => {
+            error!(
+                "Gift bytes: grants read failed for {}: {:?}",
+                subscription_id, e
+            );
+            None
+        }
+    };
+
+    let limit_after = match &target {
+        Some(grant) => match memory
+            .db
+            .sub()
+            .add_grant_traffic_limit(&grant.id, req.bytes)
+            .await
+        {
+            Ok(limit) => limit,
+            Err(e) => {
+                error!(
+                    "Gift bytes: quota update failed for {} grant {}: {:?}",
+                    subscription_id, grant.id, e
+                );
+                None
+            }
+        },
+        // No metered grant to top up: the gift becomes its own volume grant, so
+        // the bytes are spendable instead of a receipt for nothing. A volume
+        // plan carries no term, like a Super Duper purchase.
+        None => match grant_gift_grant(&memory, subscription_id, req.bytes).await {
+            Ok(limit) => limit,
+            Err(e) => {
+                error!(
+                    "Gift bytes: creating a grant for {} failed: {:?}",
+                    subscription_id, e
+                );
+                return Ok(Box::new(warp::reply::with_status(
+                    warp::reply::json(&serde_json::json!({
+                        "status": 500,
+                        "message": "Failed to create a grant for the gift",
+                    })),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )));
+            }
+        },
+    };
+
+    let gift_total = match memory
+        .db
+        .sub()
+        .add_gift_bytes(&subscription_id, req.bytes)
+        .await
+    {
+        Ok(total) => total,
+        Err(e) => {
+            error!(
+                "Gift bytes: recording the gift failed for {}: {:?}",
+                subscription_id, e
+            );
+            return Ok(Box::new(warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({
+                    "status": 500,
+                    "message": "Failed to record gift bytes",
+                })),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )));
+        }
+    };
+
+    // The cabinet reads the quota from the grant, so a raised limit has to reach
+    // memory too — otherwise the user sees the old bar until the next reload.
+    if limit_after.is_some() {
+        if let Some(grant) = target {
+            let mut mem = memory.memory.write().await;
+            mem.peers_state
+                .access
+                .set_traffic_limit(&subscription_id, grant.id, limit_after);
+        }
+    }
+
+    Ok(Box::new(warp::reply::json(&serde_json::json!({
+        "id": subscription_id,
+        "bytes_added": req.bytes,
+        "gift_bytes": gift_total,
+        "grant_limit": limit_after,
+    }))))
+}
+
 pub async fn admin_api_delete_subscription_handler<N, C, S>(
     subscription_id: uuid::Uuid,
     memory: MemSync<N, C, S>,

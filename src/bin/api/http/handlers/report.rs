@@ -1066,12 +1066,176 @@ where
     }
 }
 
-/// Сохраняет сообщение из формы «Напишите нам».
+/// Заявка с лендинга: роутер (`/router-preorder/`) или Premium (`/premium/`).
 ///
-/// Своей ручки у формы нет: клиент кладёт `feedback` в тело `/v1/report/block`,
-/// рядом с обычным отчётом. Ошибки записи не влияют на ответ — отчёт важнее, а
-/// сообщение можно переотправить (клиент это делает сам при обрыве сети, ключ
-/// идемпотентности — `feedback_id`).
+/// Отдельной таблицы намеренно нет: заявка — это сообщение в поддержку с
+/// `support_tag` вида `router-preorder` / `premium-preorder`, поэтому она сразу
+/// видна в дашборде и уходит тем же каналом (`deliver_support_messages`), что и
+/// обращения из приложения. Вторая таблица означала бы второй канал доставки и
+/// второе место, где заявку можно потерять.
+///
+/// Контакт обязателен: без способа связаться с человеком заявка бесполезна — по
+/// ней нельзя ни ответить, ни уточнить локацию. Поэтому `contact`, `email` или
+/// `phone` обязаны прийти хотя бы одним полем, иначе 400.
+#[derive(Deserialize)]
+pub struct PreorderRequest {
+    /// `router` или `premium`. Незнакомое значение превращается в `router`:
+    /// лишний тег в дашборде лучше потерянной заявки.
+    #[serde(default)]
+    pub product: Option<String>,
+    /// Способ связи одним полем — email, телефон или @telegram.
+    #[serde(default)]
+    pub contact: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub phone: Option<String>,
+    /// Срок подписки (Premium): `3m` / `12m` / `unsure`.
+    #[serde(default)]
+    pub term: Option<String>,
+    /// Желаемая локация (Premium).
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// POST /v1/router/preorder и /v1/premium/preorder — публичные, без авторизации
+/// и без подписки: человек заказывает продукт до того, как у него что-то есть.
+pub async fn preorder_handler<N, C, S>(
+    product: &str,
+    req: PreorderRequest,
+    memory: MemSync<N, C, S>,
+    remote: Option<SocketAddr>,
+    x_forwarded_for: Option<String>,
+    rate_limiter: Arc<RateLimiter>,
+) -> Result<impl Reply, warp::Rejection>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    Connection: From<C>,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq + From<Subscription>,
+{
+    let ip = client_ip(remote, x_forwarded_for.as_deref());
+    if !rate_limiter.check(ip) {
+        return Ok(warp::reply::with_status(
+            warp::reply::json(&serde_json::json!({
+                "status": 429,
+                "error": "too many requests"
+            })),
+            warp::http::StatusCode::TOO_MANY_REQUESTS,
+        )
+        .into_response());
+    }
+
+    let clean = |v: &Option<String>, max: usize| -> Option<String> {
+        v.as_deref()
+            .map(|s| s.trim().chars().take(max).collect::<String>())
+            .filter(|s| !s.is_empty())
+    };
+
+    let email = clean(&req.email, 200);
+    let phone = clean(&req.phone, 100);
+    let contact_field = clean(&req.contact, 200);
+
+    // Контакт — жёсткое требование, а не пожелание: без него заявку некуда
+    // отправить. Приоритет — явное поле «как связаться», затем email, затем
+    // телефон.
+    let contact = contact_field
+        .clone()
+        .or_else(|| email.clone())
+        .or_else(|| phone.clone());
+    let Some(contact) = contact else {
+        return Ok(warp::reply::with_status(
+            warp::reply::json(&serde_json::json!({
+                "status": 400,
+                "error": "contact required"
+            })),
+            warp::http::StatusCode::BAD_REQUEST,
+        )
+        .into_response());
+    };
+
+    // Тег по продукту: заявки на роутер и на Premium разбираются отдельно,
+    // иначе в дашборде они сливаются в один список «предзаказ».
+    let tag = if product == "premium" {
+        "premium-preorder"
+    } else {
+        "router-preorder"
+    };
+
+    let geo = fcore::geoip::lookup_full(ip);
+
+    let mut message = String::from(if product == "premium" {
+        "Заявка на Premium"
+    } else {
+        "Предзаказ роутера FRKN"
+    });
+    message.push_str(&format!("\nСвязаться: {contact}"));
+    if let Some(e) = email.as_deref() {
+        if Some(e) != contact_field.as_deref() {
+            message.push_str(&format!("\nEmail: {e}"));
+        }
+    }
+    if let Some(p) = phone.as_deref() {
+        if Some(p) != contact_field.as_deref() {
+            message.push_str(&format!("\nТелефон/Telegram: {p}"));
+        }
+    }
+    if let Some(term) = clean(&req.term, 16) {
+        message.push_str(&format!("\nСрок: {term}"));
+    }
+    if let Some(loc) = clean(&req.location, 32) {
+        message.push_str(&format!("\nЛокация: {loc}"));
+    }
+    if let Some(src) = clean(&req.source, 64) {
+        message.push_str(&format!("\nИсточник: {src}"));
+    }
+
+    let row = SupportMessage {
+        id: uuid::Uuid::new_v4(),
+        subscription_id: None,
+        support_tag: Some(tag.to_string()),
+        message,
+        contact: Some(contact),
+        lang: clean(&req.lang, 8),
+        attach_report: false,
+        app_version: Some("web".to_string()),
+        platform: Some(tag.to_string()),
+        os: None,
+        client_country: geo.country.clone(),
+        report_id: None,
+    };
+
+    match memory.db.report().insert_support_message(&row).await {
+        Ok(_) => Ok(warp::reply::json(&serde_json::json!({
+            "status": 200,
+            "message": "accepted"
+        }))
+        .into_response()),
+        Err(e) => {
+            tracing::error!("preorder: cannot store {}: {e}", row.id);
+            Ok(warp::reply::with_status(
+                warp::reply::json(&serde_json::json!({
+                    "status": 500,
+                    "error": "cannot store preorder"
+                })),
+                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .into_response())
+        }
+    }
+}
+
 async fn store_feedback<N, C, S>(
     memory: &MemSync<N, C, S>,
     req: &BlockReportEnvelope,

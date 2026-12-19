@@ -150,6 +150,89 @@ impl PgSubscription {
         Ok(i64::from(row.try_get::<_, i32>("gift_days").unwrap_or(0)))
     }
 
+    /// Free gift traffic of a subscription (the same campaign as `gift_days`,
+    /// but in bytes). Read on its own so a freshly written value is visible
+    /// without waiting for a memory reload. An older schema without the column
+    /// reads as 0.
+    pub async fn gift_bytes(&self, id: &uuid::Uuid) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = match client
+            .query_opt("SELECT gift_bytes FROM subscriptions WHERE id = $1", &[id])
+            .await
+        {
+            Ok(row) => row,
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_COLUMN) => {
+                return Ok(0)
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        Ok(row
+            .and_then(|row| row.try_get::<_, i64>("gift_bytes").ok())
+            .unwrap_or(0))
+    }
+
+    /// Credits `bytes` of gift traffic to the subscription and returns the new
+    /// gift total.
+    ///
+    /// The bytes are folded into the live metered grant, because that grant is
+    /// what the api meters and what the cabinet shows: a receipt without a
+    /// raised quota would be a lie. When the subscription holds no metered
+    /// grant (unlimited plan or none at all) the caller passes the grant it
+    /// created for the gift, so the counter and the quota move together.
+    pub async fn add_gift_bytes(&self, sub_id: &uuid::Uuid, bytes: i64) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let now = chrono::Utc::now();
+
+        let row = client
+            .query_one(
+                r#"
+                UPDATE subscriptions
+                SET gift_bytes = COALESCE(gift_bytes, 0) + $1,
+                    updated_at = $2
+                WHERE id = $3
+                RETURNING gift_bytes
+                "#,
+                &[&bytes, &now, sub_id],
+            )
+            .await?;
+
+        Ok(row.try_get::<_, i64>("gift_bytes").unwrap_or(0))
+    }
+
+    /// Raises the quota of one live metered grant by `bytes` and returns the
+    /// grant's new `traffic_limit`, or `None` when the grant is gone, revoked
+    /// or unlimited (an unlimited grant has no quota to raise).
+    pub async fn add_grant_traffic_limit(
+        &self,
+        access_id: &uuid::Uuid,
+        bytes: i64,
+    ) -> Result<Option<i64>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_opt(
+                r#"
+                UPDATE subscription_access
+                SET traffic_limit = COALESCE(traffic_limit, 0) + $1,
+                    updated_at = now()
+                WHERE id = $2
+                  AND revoked_at IS NULL
+                  AND traffic_limit IS NOT NULL
+                RETURNING traffic_limit
+                "#,
+                &[&bytes, access_id],
+            )
+            .await?;
+
+        Ok(row.map(|r| r.get::<_, i64>("traffic_limit")))
+    }
+
     /// One `INSERT INTO subscriptions` for a freshly built row, shared by
     /// `create` and the limit-aware child insert so both always write the
     /// same set of columns. Generic over the client so it works both on a

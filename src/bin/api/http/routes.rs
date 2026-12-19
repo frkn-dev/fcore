@@ -582,6 +582,18 @@ where
             .and(warp::header::optional::<String>("authorization"))
             .and_then(admin_api_extend_subscription_handler);
 
+        let admin_api_gift_bytes_route = warp::post()
+            .and(warp::path!(
+                "admin" / "api" / "subscriptions" / Uuid / "gift-bytes"
+            ))
+            .and(warp::path::end())
+            .and(warp::body::json())
+            .and(with_sync(self.sync.clone()))
+            .and(with_param_bool(admin_enabled))
+            .and(with_param_string(admin_token.clone()))
+            .and(warp::header::optional::<String>("authorization"))
+            .and_then(admin_api_gift_bytes_handler);
+
         // Shards: declare one, or change its plan/title/kind/caps. The plan
         // cannot be derived from an opaque id, so this is the only place it is
         // set — no hand-written SQL during provisioning.
@@ -764,6 +776,7 @@ where
             .or(admin_api_assign_premium_route)
             .or(admin_api_create_subscription_route)
             .or(admin_api_extend_subscription_route)
+            .or(admin_api_gift_bytes_route)
             .or(admin_api_shards_get)
             .or(admin_api_shards_put)
             .or(admin_api_shards_delete)
@@ -1332,6 +1345,51 @@ where
             let limiter = report_sub_limiter.clone();
             warp::any().map(move || limiter.clone())
         };
+
+        // POST /v1/router/preorder и /v1/premium/preorder — заявки с лендингов.
+        // Публичные, без авторизации: человек заказывает продукт до того, как у
+        // него появилась подписка. 5 заявок в час на IP.
+        let preorder_rate_limiter =
+            Arc::new(RateLimiter::new(5, std::time::Duration::from_secs(3600)));
+        let with_preorder_limiter = {
+            let limiter = preorder_rate_limiter.clone();
+            warp::any().map(move || limiter.clone())
+        };
+        let post_router_preorder_route = warp::post()
+            .and(warp::path("v1"))
+            .and(warp::path("router"))
+            .and(warp::path("preorder"))
+            .and(warp::path::end())
+            .and(warp::body::content_length_limit(4 * 1024))
+            .and(warp::body::json())
+            .and(with_sync(self.sync.clone()))
+            .and(warp::addr::remote())
+            .and(warp::header::optional::<String>("x-forwarded-for"))
+            .and(with_preorder_limiter.clone())
+            .and_then(|req, sync, remote, xff, limiter| async move {
+                crate::http::handlers::report::preorder_handler(
+                    "router", req, sync, remote, xff, limiter,
+                )
+                .await
+            });
+
+        let post_premium_preorder_route = warp::post()
+            .and(warp::path("v1"))
+            .and(warp::path("premium"))
+            .and(warp::path("preorder"))
+            .and(warp::path::end())
+            .and(warp::body::content_length_limit(4 * 1024))
+            .and(warp::body::json())
+            .and(with_sync(self.sync.clone()))
+            .and(warp::addr::remote())
+            .and(warp::header::optional::<String>("x-forwarded-for"))
+            .and(with_preorder_limiter)
+            .and_then(|req, sync, remote, xff, limiter| async move {
+                crate::http::handlers::report::preorder_handler(
+                    "premium", req, sync, remote, xff, limiter,
+                )
+                .await
+            });
 
         // POST /v1/report/block и /v1/report/scan — шифрованный конверт gateway,
         // как у /v1/services: клиент не умеет читать plaintext-ответ.
@@ -2543,6 +2601,8 @@ where
             .or(post_shares_list_route)
             .or(post_share_revoke_route)
             // Block telemetry
+            .or(post_router_preorder_route)
+            .or(post_premium_preorder_route)
             .or(post_block_report_route)
             .or(post_scan_report_route)
             .or(post_nodes_load_route)

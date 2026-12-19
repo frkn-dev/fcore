@@ -121,6 +121,12 @@ pub struct SubscriptionResponse {
     /// «Вам добавлено N дней бесплатно». Older backends omit the field.
     #[serde(default)]
     pub gift_days: i64,
+    /// Free gift traffic of the same campaign: the cabinet shows
+    /// «Вам добавлено N ГБ бесплатно». It is already folded into the live
+    /// metered grant, so this is a receipt, not an extra balance. Older
+    /// backends omit the field.
+    #[serde(default)]
+    pub gift_bytes: i64,
 }
 
 fn default_plane() -> String {

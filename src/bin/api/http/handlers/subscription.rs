@@ -528,6 +528,15 @@ where
             0
         }
     };
+    // Gift traffic of the same campaign: already folded into the metered grant,
+    // so this is what the cabinet shows as «добавлено N ГБ бесплатно».
+    let gift_bytes = match memory.db.sub().gift_bytes(&sub_id).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!("subscription {} gift_bytes read failed: {}", sub_id, e);
+            0
+        }
+    };
 
     // Safe projection of every connection of the subscription (soft-deleted
     // included, the front hides them) with the user-facing device label
@@ -944,6 +953,7 @@ where
         v2_since,
         traffic_exhausted,
         gift_days,
+        gift_bytes,
     };
 
     Ok(Box::new(warp::reply::json(&sub_resp)))
@@ -1869,6 +1879,7 @@ mod tests {
             v2_since: None,
             traffic_exhausted: false,
             gift_days: 0,
+            gift_bytes: 0,
         };
 
         let value = serde_json::to_value(&response).unwrap();
