@@ -521,6 +521,19 @@ where
 
     // Free gift days of the migration campaign. Read from the row as well:
     // the admin extension writes it, so a cached value would lag behind.
+    // Referral bonus for the cabinet line: how many friends paid through this
+    // subscription's code and how much Super Duper those invites added. It is
+    // the same ledger the reward writes, so the number cannot drift from what
+    // was actually granted.
+    let (referral_invited, referral_bonus_bytes) =
+        match memory.db.referral().stats(sub_id).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                tracing::warn!("subscription {} referral stats failed: {}", sub_id, e);
+                (0, 0)
+            }
+        };
+
     let gift_days = match memory.db.sub().gift_days(&sub_id).await {
         Ok(days) => days,
         Err(e) => {
@@ -944,6 +957,8 @@ where
         v2_since,
         traffic_exhausted,
         gift_days,
+        referral_bonus_bytes,
+        referral_invited,
     };
 
     Ok(Box::new(warp::reply::json(&sub_resp)))
@@ -1880,6 +1895,8 @@ mod tests {
             v2_since: None,
             traffic_exhausted: false,
             gift_days: 0,
+            referral_bonus_bytes: 0,
+            referral_invited: 0,
         };
 
         let value = serde_json::to_value(&response).unwrap();

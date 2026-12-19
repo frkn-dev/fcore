@@ -187,6 +187,25 @@ where
         );
     }
 
+    // A pending bonus is opened against a real key: an unknown one would create
+    // a row that can never be completed and, worse, would pay the referrer for
+    // a purchase that does not exist.
+    if req.payer_subscription_id.is_none() {
+        let Some(key) = payer_key.as_deref() else {
+            unreachable!("payer_key was proven present above")
+        };
+        match memory.db.key().get(key).await {
+            Some(_) => {}
+            None => {
+                return json_reply(
+                    404,
+                    "key not found",
+                    serde_json::json!({ "error": "key_not_found" }),
+                )
+            }
+        }
+    }
+
     // A self-referral is not a referral. The friend must be someone else.
     if let Some(payer) = req.payer_subscription_id {
         if let Some(reason) = pair_rejection(referrer_id, payer) {
