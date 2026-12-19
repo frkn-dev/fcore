@@ -1356,7 +1356,18 @@ impl ExitDedupe {
             if event == ExitEvent::Recovered {
                 // Отбой пишем только если об аварии сообщали: флап, который
                 // письма не породил, не должен породить и «всё хорошо».
-                if track.emailed.is_none() {
+                //
+                // Проверять мало `is_none()`: после отправленного отбоя в
+                // `emailed` лежит Some(Recovered) — эпизод уже закрыт. Живой
+                // случай (adn-99999-nl01, gov, 19.12.2026): одно падение на
+                // 165 с объявили, отбой отправили, а дальше выход мигал по
+                // 10-20 с — и на каждый флап уходило новое «всё хорошо»,
+                // восемь штук за час. Отбой уместен только пока письмом
+                // объявлена именно АВАРИЯ.
+                if !matches!(
+                    track.emailed,
+                    Some(ExitEvent::Dead) | Some(ExitEvent::Degraded)
+                ) {
                     self.store(key, track);
                     return ExitDecision::Suppress("nothing-to-recover");
                 }
@@ -2590,6 +2601,98 @@ mod tests {
             ),
             ExitDecision::Suppress("repeat")
         );
+    }
+
+    /// Обратная сторона предыдущего теста: отбой НАСТОЯЩЕЙ аварии не должен
+    /// потеряться, если между объявлением и возвратом выход успел мигнуть.
+    #[test]
+    fn exit_dedupe_still_reports_recovery_of_an_announced_outage() {
+        let mut d = ExitDedupe::new();
+        let policy = exit_policy();
+        let t0 = Utc::now();
+
+        // Авария объявлена.
+        assert_eq!(
+            d.decide("ru", "sh-0001-nl02", ExitEvent::Dead, 900, &policy, false, t0),
+            ExitDecision::Send { reminder: false }
+        );
+        // Ухудшение короче dwell: письма нет, но и объявленная авария не забыта.
+        assert_eq!(
+            d.decide(
+                "ru",
+                "sh-0001-nl02",
+                ExitEvent::Degraded,
+                20,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(950)
+            ),
+            ExitDecision::Suppress("flap")
+        );
+        // Реальный возврат: владелец обязан узнать, что группа снова жива.
+        assert_eq!(
+            d.decide(
+                "ru",
+                "sh-0001-nl02",
+                ExitEvent::Recovered,
+                30,
+                &policy,
+                false,
+                t0 + chrono::Duration::seconds(990)
+            ),
+            ExitDecision::Send { reminder: false }
+        );
+    }
+
+    /// Регресс: один настоящий эпизод аварии + флапы после него не должны
+    /// давать письмо «всё хорошо» на каждый флап.
+    ///
+    /// Живой случай (adn-99999-nl01, gov, 19.12.2026): одно падение на 165 с
+    /// (critical — у gov единственный выход), затем выход мигал по 10-20 с, и
+    /// API отправил восемь exit_recovered за час. Причина: в ветке `!ripe`
+    /// `emailed` сохранял отметку о прошлом эпизоде, поэтому следующий отбой
+    /// считал, что «об аварии писали».
+    #[test]
+    fn exit_dedupe_does_not_report_a_recovery_for_every_flap() {
+        let mut d = ExitDedupe::new();
+        let policy = exit_policy();
+        let t0 = Utc::now();
+
+        // Одно настоящее падение: 165 с без живого выхода — письмо.
+        assert_eq!(
+            d.decide("gov", "adn-99999-nl01", ExitEvent::Dead, 165, &policy, true, t0),
+            ExitDecision::Send { reminder: false }
+        );
+        // Отбой после настоящей аварии — одно письмо.
+        let t1 = t0 + chrono::Duration::seconds(180);
+        assert_eq!(
+            d.decide("gov", "adn-99999-nl01", ExitEvent::Recovered, 19, &policy, false, t1),
+            ExitDecision::Send { reminder: false }
+        );
+
+        // Дальше шквал флапов по 10-20 с: каждое падение короче dwell,
+        // поэтому об аварии не пишем и об отбое тоже не пишем.
+        for i in 0..6 {
+            let dead_at = t1 + chrono::Duration::seconds(60 * (i + 1));
+            assert_eq!(
+                d.decide("gov", "adn-99999-nl01", ExitEvent::Dead, 10, &policy, false, dead_at),
+                ExitDecision::Suppress("flap"),
+                "флап #{i}: падение короче dwell не должно порождать письмо"
+            );
+            assert_eq!(
+                d.decide(
+                    "gov",
+                    "adn-99999-nl01",
+                    ExitEvent::Recovered,
+                    19,
+                    &policy,
+                    false,
+                    dead_at + chrono::Duration::seconds(19)
+                ),
+                ExitDecision::Suppress("nothing-to-recover"),
+                "флап #{i}: отбой без объявленной аварии не должен писаться"
+            );
+        }
     }
 
     #[test]
