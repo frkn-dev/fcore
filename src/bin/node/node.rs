@@ -369,27 +369,16 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
     // env-wide snapshot — that is the pre-pool generation.
     let mut topics = vec![topic_updates, topic_init];
 
-    // Connection families follow the handler clients: one family = one client
-    // a node can hold, so a node hears only the protocols its build serves.
-    // The api keeps publishing the legacy env-wide `updates-<env>` too, and
-    // until this node's own generation retires it, the node listens to both —
-    // it filters what it applies anyway, and the family just cuts the noise.
-    // A tag with no client here still gets ERROR-free handling downstream
-    // (handle_message logs it at debug), which covers a config change without
-    // a matching subscription change.
+    // Connection families follow the inbounds the node actually serves: one
+    // family = one handler a node can hold, so a node hears only the protocols
+    // its own config declares. The build feature is not the gate — a binary
+    // compiled with xray but configured without an `[xray]` section has no
+    // handler to feed, and hearing the family anyway turns every message of
+    // that family into an error on a protocol the node cannot apply (the api
+    // still publishes the legacy env-wide `updates-<env>` to everybody).
     let env = settings.node.env.clone();
-    #[cfg(feature = "xray")]
-    if handler_client.is_some() {
-        topics.push(Topic::UpdatesXray(env.clone()));
-    }
-    #[cfg(feature = "wireguard")]
-    if wg_client.is_some() {
-        topics.push(Topic::UpdatesWg(env.clone()));
-    }
-    #[cfg(feature = "amnezia-wg")]
-    if awg_client.is_some() {
-        topics.push(Topic::UpdatesAwg(env.clone()));
-    }
+    #[cfg(any(feature = "xray", feature = "wireguard", feature = "amnezia-wg"))]
+    topics.extend(connection_family_topics(node.inbounds.keys(), &env));
 
     topics.push(Topic::PeersUpdates(
         settings.node.env.clone(),
@@ -1038,4 +1027,80 @@ fn divergence_ratio(local: u64, api: u64) -> f64 {
         return 0.0;
     }
     (local.abs_diff(api) as f64) / (api as f64)
+}
+
+/// Connection-family topics for the inbounds a node actually serves.
+///
+/// One family = one handler a node can hold, so the subscription follows the
+/// inbounds the config declares, never the build features: a node compiled
+/// with xray but configured without an `[xray]` section has no handler to
+/// feed, and hearing that family anyway turns every one of its messages into
+/// an error on a protocol the node cannot apply — while the api still
+/// publishes the legacy env-wide `updates-<env>` to everybody. Tags with no
+/// family (hysteria2 on `auth`, mtproto, the peers planes) contribute nothing.
+#[cfg(any(feature = "xray", feature = "wireguard", feature = "amnezia-wg"))]
+fn connection_family_topics<'a, I>(tags: I, env: &fcore::Env) -> Vec<Topic>
+where
+    I: IntoIterator<Item = &'a Tag>,
+{
+    let mut families: Vec<Topic> = Vec::new();
+    for tag in tags {
+        if let Some(family) = Topic::family_for(tag, env) {
+            if !families.contains(&family) {
+                families.push(family);
+            }
+        }
+    }
+    families
+}
+
+#[cfg(all(
+    test,
+    any(feature = "xray", feature = "wireguard", feature = "amnezia-wg")
+))]
+mod family_topic_tests {
+    use super::*;
+
+    fn env() -> fcore::Env {
+        "0002".parse().expect("env parses")
+    }
+
+    #[test]
+    fn a_peers_only_node_subscribes_to_no_connection_family() {
+        // at01/kz01: `[awg_peers]` only, no `[xray]`, no `[awg]`. The peers
+        // plane has its own topic; a connection family here would only carry
+        // messages the node has no handler for.
+        let topics = connection_family_topics([&Tag::AmneziaPeer], &env());
+        assert!(topics.is_empty(), "got {topics:?}");
+    }
+
+    #[test]
+    fn xray_inbounds_select_the_xray_family_once() {
+        let topics = connection_family_topics(
+            [&Tag::VlessXhttpCdn, &Tag::Vmess, &Tag::Shadowsocks],
+            &env(),
+        );
+        assert_eq!(topics, vec![Topic::UpdatesXray(env())]);
+    }
+
+    #[test]
+    fn wg_and_awg_are_separate_families() {
+        let topics = connection_family_topics(
+            [&Tag::Wireguard, &Tag::AmneziaWg, &Tag::AmneziaWgMobile],
+            &env(),
+        );
+        assert_eq!(
+            topics,
+            vec![Topic::UpdatesWg(env()), Topic::UpdatesAwg(env())]
+        );
+    }
+
+    #[test]
+    fn protocols_without_a_family_add_no_topic() {
+        let topics = connection_family_topics(
+            [&Tag::Hysteria2, &Tag::Mtproto, &Tag::AmneziaPeer],
+            &env(),
+        );
+        assert!(topics.is_empty(), "got {topics:?}");
+    }
 }

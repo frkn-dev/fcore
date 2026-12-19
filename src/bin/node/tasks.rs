@@ -249,6 +249,20 @@ where
 
         for msg in &msgs {
             let identity = PeerIdentity::new(&msg.public_key, peer_plane::host(&msg.address));
+            // Same rule as connections: a node programs only the peer plane it
+            // declares. Without an inbound for the tag there is no interface
+            // to program, and the api listing a peer here means the node's
+            // config is behind its pool — worth a line, but never an ERROR per
+            // every full sync.
+            if self.node.inbound(msg.tag).is_none() {
+                tracing::warn!(
+                    "peers: skipping {} {} — no {:?} inbound on this node",
+                    msg.public_key,
+                    msg.address,
+                    msg.tag
+                );
+                continue;
+            }
             // Listed is listed, however the apply turns out: the mirror is the
             // api's desired state, the interface is reconciled towards it.
             keep.entry(msg.tag).or_default().insert(identity.clone());
@@ -382,6 +396,29 @@ where
     }
 
     async fn handle_message(&self, msg: Message) -> Result<()> {
+        // A node only serves the inbounds its own config declares, and the
+        // api's legacy env-wide topic carries every family of the env. A
+        // message for a protocol this node does not serve is therefore a
+        // normal sight, not a failure: skip it at debug level. The gate is the
+        // inbound, not the build feature — a binary compiled with xray but
+        // configured without an `[xray]` section has no handler to call, and
+        // returning Err here would abort the whole batch (try_join_all) over a
+        // message the node was never meant to apply.
+        if self.node.inbound(msg.tag).is_none() {
+            if matches!(msg.action, Action::Delete) {
+                // The connection cannot have been created here, but a stale
+                // entry from an earlier config must not survive the delete.
+                let mut mem = self.memory.write().await;
+                let _ = mem.remove(&msg.conn_id);
+            }
+            tracing::debug!(
+                "skipping {} for {:?}: no inbound for this proto on this node",
+                msg.conn_id,
+                msg.tag
+            );
+            return Ok(());
+        }
+
         match msg.action {
             Action::Create | Action::Update => {
                 #[cfg(any(feature = "xray", feature = "wireguard", feature = "amnezia-wg"))]
@@ -850,6 +887,17 @@ where
         allow(dead_code)
     )]
     async fn reconcile_tag(&self, tag: Tag) {
+        // A tag without an inbound has no interface to program. The mirror can
+        // still hold such peers from a snapshot written before the config
+        // changed (that is exactly the `pl1` peer on a host with
+        // `[awg_peers] enabled=false`), and reconciling it only produces
+        // "interface is not configured" on every full sync. Drop them instead:
+        // the node does not serve that plane, so it must not report traffic
+        // for it either.
+        if self.node.inbound(tag).is_none() {
+            self.peers.write().await.retain(|_, peer| peer.tag != tag);
+            return;
+        }
         let desired = {
             let mirror = self.peers.read().await;
             peer_plane::desired_by_key(&mirror, tag)
