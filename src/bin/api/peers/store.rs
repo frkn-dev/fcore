@@ -337,6 +337,24 @@ impl AccessStore {
         self.by_key.insert((subscription_id, env), row);
     }
 
+    /// Set the quota of one grant held by a subscription.
+    ///
+    /// A gift or a top-up raises `traffic_limit` in the database; the cabinet
+    /// and the enforcer read the hot copy, so the same number has to land here
+    /// or the user keeps looking at the old bar until the next reload.
+    pub fn set_traffic_limit(
+        &mut self,
+        subscription_id: &Uuid,
+        grant_id: Uuid,
+        limit: Option<i64>,
+    ) {
+        for ((sub, _env), row) in self.by_key.iter_mut() {
+            if sub == subscription_id && row.id == grant_id {
+                row.traffic_limit = limit;
+            }
+        }
+    }
+
     pub fn get(&self, subscription_id: &Uuid, env: &Env) -> Option<&AccessRow> {
         self.by_key.get(&(*subscription_id, env.to_string()))
     }

@@ -426,3 +426,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS referral_rewards_payer_key
 
 CREATE INDEX IF NOT EXISTS referral_rewards_referrer_idx
     ON referral_rewards (referrer_subscription_id, created_at DESC);
+
+-- Gift traffic receipt (see deploy/migrations/0040_gift_bytes.sql).
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS gift_bytes bigint NOT NULL DEFAULT 0;

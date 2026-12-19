@@ -243,6 +243,18 @@ pub fn live_metered_limit(grants: &[&AccessRow], now: DateTime<Utc>) -> Option<i
         .and_then(|grant| grant.traffic_limit)
 }
 
+/// The live metered grant itself, not just its cap: gift traffic is credited
+/// to that grant's `traffic_limit`, so the caller needs the row to name it.
+pub fn live_metered_grant<'a>(
+    grants: &[&'a AccessRow],
+    now: DateTime<Utc>,
+) -> Option<&'a AccessRow> {
+    grants
+        .iter()
+        .copied()
+        .find(|grant| grant.traffic_limit.is_some() && grant_is_active(grant, 0, now))
+}
+
 /// Per-plan view for the cabinet and the app.
 ///
 /// Both sold plans are always listed (`active: false` for the one not bought
