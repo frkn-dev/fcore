@@ -252,8 +252,10 @@ impl PgReferral {
         let row = client
             .query_one(
                 r#"
-                SELECT count(*) AS invited,
-                       COALESCE(sum(value_bytes), 0) AS granted_bytes
+                -- `sum` over bigint is `numeric` in Postgres; decoding it as
+                -- i64 panics the worker, so the total is cast back explicitly.
+                SELECT count(*)::bigint AS invited,
+                       COALESCE(sum(value_bytes), 0)::bigint AS granted_bytes
                 FROM referral_rewards
                 WHERE referrer_subscription_id = $1
                 "#,
