@@ -521,6 +521,19 @@ where
 
     // Free gift days of the migration campaign. Read from the row as well:
     // the admin extension writes it, so a cached value would lag behind.
+    // Referral bonus for the cabinet line: how many friends paid through this
+    // subscription's code and how much Super Duper those invites added. It is
+    // the same ledger the reward writes, so the number cannot drift from what
+    // was actually granted.
+    let (referral_invited, referral_bonus_bytes) =
+        match memory.db.referral().stats(sub_id).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                tracing::warn!("subscription {} referral stats failed: {}", sub_id, e);
+                (0, 0)
+            }
+        };
+
     let gift_days = match memory.db.sub().gift_days(&sub_id).await {
         Ok(days) => days,
         Err(e) => {
@@ -953,6 +966,8 @@ where
         v2_since,
         traffic_exhausted,
         gift_days,
+        referral_bonus_bytes,
+        referral_invited,
         gift_bytes,
     };
 
@@ -994,10 +1009,21 @@ where
         )));
     };
 
+    // "May this subscription invite?" is answered here, not by mrkting: a
+    // referrer is paid while it holds a live non-trial grant, which a Lite
+    // Super Duper customer does and a trial does not. `expires_at` is NULL for
+    // every Lite pack, so a caller reading only that field would wrongly
+    // refuse the referrers who most often invite.
+    let eligible = matches!(
+        memory.db.referral().ineligibility(sub.id()).await,
+        Ok(None)
+    );
+
     let resp = serde_json::json!({
         "id": sub.id(),
         "refer_code": sub.refer_code(),
         "expires_at": sub.expires_at(),
+        "eligible": eligible,
     });
 
     Ok(Box::new(warp::reply::json(&resp)))
@@ -1879,6 +1905,8 @@ mod tests {
             v2_since: None,
             traffic_exhausted: false,
             gift_days: 0,
+            referral_bonus_bytes: 0,
+            referral_invited: 0,
             gift_bytes: 0,
         };
 

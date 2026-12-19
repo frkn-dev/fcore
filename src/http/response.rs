@@ -121,6 +121,15 @@ pub struct SubscriptionResponse {
     /// «Вам добавлено N дней бесплатно». Older backends omit the field.
     #[serde(default)]
     pub gift_days: i64,
+    /// Referral bonus this subscription earned: how many friends paid through
+    /// its code and how much Super Duper volume those invites added. The
+    /// cabinet shows it as its own line next to the days, so a customer can see
+    /// the bonus exists without hunting for a plan row. Older backends omit the
+    /// fields, which read as zero.
+    #[serde(default)]
+    pub referral_bonus_bytes: i64,
+    #[serde(default)]
+    pub referral_invited: i64,
     /// Free gift traffic of the same campaign: the cabinet shows
     /// «Вам добавлено N ГБ бесплатно». It is already folded into the live
     /// metered grant, so this is a receipt, not an extra balance. Older

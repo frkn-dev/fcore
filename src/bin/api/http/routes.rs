@@ -2449,6 +2449,41 @@ where
                     },
                 );
 
+        // Referral bonuses: payment-gw reports the payment, the api decides
+        // whether the pair earns a bonus and writes it as a Super Duper grant.
+        let post_referral_reward_route = warp::post()
+            .and(warp::path!("v1" / "referral" / "reward"))
+            .and(warp::path::end())
+            .and(mgmt_auth.clone())
+            .and(warp::body::json())
+            .and(with_sync(self.sync.clone()))
+            .and_then(
+                |req: crate::http::handlers::referral::ReferralRewardRequest,
+                 sync: MemSync<N, C, S>| async move {
+                    Ok::<Box<dyn warp::Reply>, warp::Rejection>(
+                        crate::http::handlers::referral::post_referral_reward_handler(req, sync)
+                            .await,
+                    )
+                },
+            );
+
+        // Open like `GET /subscription/{id}`: the subscription id is the
+        // capability that already opens the cabinet.
+        let get_referral_status_route = warp::get()
+            .and(warp::path!("v1" / "referral" / "status"))
+            .and(warp::path::end())
+            .and(warp::query::<crate::http::handlers::referral::ReferralStatusQuery>())
+            .and(with_sync(self.sync.clone()))
+            .and_then(
+                |query: crate::http::handlers::referral::ReferralStatusQuery,
+                 sync: MemSync<N, C, S>| async move {
+                    Ok::<Box<dyn warp::Reply>, warp::Rejection>(
+                        crate::http::handlers::referral::get_referral_status_handler(query, sync)
+                            .await,
+                    )
+                },
+            );
+
         let peers_routes = post_peers_route
             .or(post_peers_prepare_route)
             .or(post_peers_resync_route)
@@ -2465,7 +2500,9 @@ where
             .or(plan_purchase_route)
             .or(post_access_route)
             .or(delete_access_route)
-            .or(get_support_route);
+            .or(get_support_route)
+            .or(post_referral_reward_route)
+            .or(get_referral_status_route);
 
         // App Store IAP: the client is optional — without [service.apple] the
         // route stays mounted and answers 503.
