@@ -130,6 +130,12 @@ pub struct SubscriptionResponse {
     pub referral_bonus_bytes: i64,
     #[serde(default)]
     pub referral_invited: i64,
+    /// Free gift traffic of the same campaign: the cabinet shows
+    /// «Вам добавлено N ГБ бесплатно». It is already folded into the live
+    /// metered grant, so this is a receipt, not an extra balance. Older
+    /// backends omit the field.
+    #[serde(default)]
+    pub gift_bytes: i64,
 }
 
 fn default_plane() -> String {

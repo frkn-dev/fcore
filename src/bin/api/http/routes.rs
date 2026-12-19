@@ -582,6 +582,18 @@ where
             .and(warp::header::optional::<String>("authorization"))
             .and_then(admin_api_extend_subscription_handler);
 
+        let admin_api_gift_bytes_route = warp::post()
+            .and(warp::path!(
+                "admin" / "api" / "subscriptions" / Uuid / "gift-bytes"
+            ))
+            .and(warp::path::end())
+            .and(warp::body::json())
+            .and(with_sync(self.sync.clone()))
+            .and(with_param_bool(admin_enabled))
+            .and(with_param_string(admin_token.clone()))
+            .and(warp::header::optional::<String>("authorization"))
+            .and_then(admin_api_gift_bytes_handler);
+
         // Shards: declare one, or change its plan/title/kind/caps. The plan
         // cannot be derived from an opaque id, so this is the only place it is
         // set — no hand-written SQL during provisioning.
@@ -764,6 +776,7 @@ where
             .or(admin_api_assign_premium_route)
             .or(admin_api_create_subscription_route)
             .or(admin_api_extend_subscription_route)
+            .or(admin_api_gift_bytes_route)
             .or(admin_api_shards_get)
             .or(admin_api_shards_put)
             .or(admin_api_shards_delete)
