@@ -446,7 +446,15 @@ where
                         });
 
                         if exists {
-                            return Err(Error::Custom("AWG user already exists".into()));
+                            // The api replays Create on every full sync; the
+                            // peer is already programmed, so this is the
+                            // idempotent success path, not a failure — an Err
+                            // here would cancel the whole batch's full sync.
+                            tracing::debug!(
+                                "AWG peer {} already present on the interface",
+                                msg.conn_id
+                            );
+                            return Ok(());
                         }
 
                         let peer = AmneziaWireguardPeer(vec![
@@ -504,7 +512,13 @@ where
                             let exist = wg_api.is_exist(pubkey.clone());
 
                             if exist {
-                                return Err(Error::Custom("WG User already exist".into()));
+                                // Same idempotent replay as AWG above: the
+                                // peer is already on the interface.
+                                tracing::debug!(
+                                    "WG peer {} already present on the interface",
+                                    msg.conn_id
+                                );
+                                return Ok(());
                             }
 
                             wg_api.create(&pubkey, wg.address).map_err(|e| {
@@ -532,16 +546,24 @@ where
                             Error::Grpc(Box::new(Status::unavailable("Xray handler unavailable")))
                         })?;
 
-                        client
-                            .create(&conn_id.clone(), msg.tag, None)
-                            .await
-                            .map_err(|err| {
-                                Error::Custom(format!(
+                        match client.create(&conn_id.clone(), msg.tag, None).await {
+                            Ok(()) => {}
+                            Err(err) if is_already_exists(&err) => {
+                                // The api replays Create on every full sync;
+                                // the user is already in the inbound.
+                                tracing::debug!(
+                                    "conn {} already present on {} — keeping it",
+                                    conn_id,
+                                    msg.tag
+                                );
+                            }
+                            Err(err) => {
+                                return Err(Error::Custom(format!(
                                     "Failed to create conn {}: {}",
-                                    conn_id.clone(),
-                                    err
-                                ))
-                            })?;
+                                    conn_id, err
+                                )))
+                            }
+                        }
 
                         let mut mem = self.memory.write().await;
                         mem.add(&conn_id.clone(), conn.into()).map_err(|err| {
@@ -566,15 +588,25 @@ where
                                 )))
                             })?;
 
-                            client
+                            match client
                                 .create(&conn_id.clone(), msg.tag, Some(password))
                                 .await
-                                .map_err(|err| {
-                                    Error::Custom(format!(
+                            {
+                                Ok(()) => {}
+                                Err(err) if is_already_exists(&err) => {
+                                    tracing::debug!(
+                                        "conn {} already present on {} — keeping it",
+                                        conn_id,
+                                        msg.tag
+                                    );
+                                }
+                                Err(err) => {
+                                    return Err(Error::Custom(format!(
                                         "Failed to create conn {}: {}",
                                         conn_id, err
-                                    ))
-                                })?;
+                                    )))
+                                }
+                            }
 
                             let mut mem = self.memory.write().await;
                             mem.add(&conn_id.clone(), conn.into()).map_err(|err| {
@@ -738,6 +770,51 @@ where
             self.collect_peer_mirror_count(Tag::WireguardPeer, "wireguard_peer")
                 .await;
         }
+    }
+}
+
+/// Xray reports a repeated AddUser as a plain `Status::unknown` with this
+/// wording; there is no typed code to match on. The api replays Create on
+/// every full sync, so "already exists" is the idempotent success path, not
+/// a failure.
+#[cfg(feature = "xray")]
+fn is_already_exists(err: &Error) -> bool {
+    err.to_string().contains("already exists")
+}
+
+#[cfg(all(test, feature = "xray"))]
+mod already_exists_tests {
+    use super::*;
+
+    #[test]
+    fn the_prod_wording_matches() {
+        // The exact line from the prod journal: xray answers AddUser for a
+        // user it already holds with Status::unknown carrying this message.
+        let err = Error::Custom(
+            "Failed to create conn 0f1fe489-5d27-40c2-a993-a4b86b3e5708: status: \
+             Unknown, message: \"proxy/vless: User \
+             0f1fe489-5d27-40c2-a993-a4b86b3e5708@pony already exists.\""
+                .to_string(),
+        );
+        assert!(is_already_exists(&err));
+    }
+
+    #[test]
+    fn grpc_errors_are_matched_too() {
+        // create() wraps the Status via Error::Grpc; its Display is the
+        // status message itself, so the wording must survive the wrap.
+        let err = Error::Grpc(Box::new(Status::unknown(
+            "proxy/vless: User 11111111-2222-3333-4444-555555555555@pony already exists.",
+        )));
+        assert!(is_already_exists(&err));
+    }
+
+    #[test]
+    fn a_real_failure_does_not_match() {
+        let unavailable = Error::Grpc(Box::new(Status::unavailable("Xray handler unavailable")));
+        assert!(!is_already_exists(&unavailable));
+        let conn = Error::Custom("Failed to create conn <id>: connection refused".to_string());
+        assert!(!is_already_exists(&conn));
     }
 }
 

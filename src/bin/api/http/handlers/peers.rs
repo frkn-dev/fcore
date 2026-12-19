@@ -1904,6 +1904,12 @@ where
             Err(e) => return db_error("allocate_env_block", e),
         }
     }
+    // The budget counts the blocks of THIS pool, so `used` must be narrowed to
+    // the same space: `used_in(env)` carries every pool of the shard, and on a
+    // multi-pool shard the sum of the others alone exceeded one /20's budget
+    // (0001: 3683 live in total == the /20 budget, refusing at 17 % fill).
+    // Addresses outside the blocks are other pools' business, not ours.
+    used.retain(|addr| blocks.iter().any(|b| b.contains_ipv4(*addr)));
     // Keep the reserve of the env's blocks free: an address freed by a revoke
     // goes to the next request, but a burst of re-issues (card switch,
     // reinstall) must not eat the last host of the block.
@@ -2326,6 +2332,11 @@ where
                         mem.peers_state.peers.used_in(&target.env),
                     )
                 };
+                // The retry budget counts the pool's own block, so `used` must
+                // be narrowed to it: addresses of sibling pools live in the
+                // same env-wide set and would exhaust the /20's budget before
+                // this pool is anywhere near full.
+                used.retain(|addr| blocks_env.iter().any(|b| b.contains_ipv4(*addr)));
                 let mut next = address;
                 let mut reason = "no_free_address";
                 let mut created: Option<PeerRow> = None;

@@ -189,24 +189,37 @@ pub fn plan(
             });
             continue;
         }
-        let env_used = used
+        // The budget counts `blocks` — the pool's own /20 — so `used` must be
+        // narrowed to the same space: `used_in(env)` carries every pool of the
+        // shard, and on a multi-pool shard the other pools alone can exceed one
+        // /20's budget (0001: 3683 live in total == the /20 budget, refusing
+        // every peer at 17 % fill). The set stays cached per env; the filter
+        // below is per-iteration, and addresses handed out in this batch are
+        // inserted after it, so they survive the next iteration's filter when
+        // they belong to that pool's blocks.
+        let env_used_all = used
             .entry(env.clone())
             .or_insert_with(|| batch.state.peers.used_in(env));
-        if env_used.len() as u64 >= alloc::allocatable(blocks) {
+        let in_blocks: HashSet<Ipv4Addr> = env_used_all
+            .iter()
+            .filter(|addr| blocks.iter().any(|b| b.contains_ipv4(**addr)))
+            .copied()
+            .collect();
+        if in_blocks.len() as u64 >= alloc::allocatable(blocks) {
             out.push(Decision::Skip {
                 card_id: target.card_id.clone(),
                 reason: crate::peers::Refusal::NoFreeAddress.code(),
             });
             continue;
         }
-        let Some(address) = alloc::first_free(blocks, env_used) else {
+        let Some(address) = alloc::first_free(blocks, &in_blocks) else {
             out.push(Decision::Skip {
                 card_id: target.card_id.clone(),
                 reason: crate::peers::Refusal::NoFreeAddress.code(),
             });
             continue;
         };
-        env_used.insert(address);
+        env_used_all.insert(address);
         *added_in_pool.entry(pool_key).or_default() += 1;
         added_sub += 1;
 
@@ -690,5 +703,152 @@ mod tests {
             &decisions[0],
             Decision::Skip { reason, .. } if *reason == "proto_not_granted"
         ));
+    }
+
+    /// Regression for the 0001 refusal: `used_in(env)` carries every pool of
+    /// the shard, the budget counts only the requested pool's block. Peers in
+    /// the sibling block must not eat this pool's budget — at the reported
+    /// numbers (227 live in one /24, budget 227) the second pool still gets
+    /// its address instead of `no_free_address`.
+    #[test]
+    fn another_pools_peers_do_not_exhaust_this_pool() {
+        let sub = Uuid::new_v4();
+        let dev = Uuid::new_v4();
+        // The pool's block is full to its budget: 227 = allocatable(/24).
+        let mut full = Vec::new();
+        for i in 2..=228u32 {
+            let mut row = peer_row(sub, dev, "eu", &format!("10.88.0.{}", i));
+            row.public_key = format!("CHANNEL{}", i);
+            full.push(row);
+        }
+        let mut state = state_with(device_row(sub, dev), full);
+        // The prod shape: each pool has its own block (`env_networks.pool`).
+        state
+            .pool_networks
+            .insert((env(), "eu".to_string()), vec!["10.88.0.0/24".to_string()]);
+        state
+            .pool_networks
+            .insert((env(), "ru".to_string()), vec!["10.89.0.0/24".to_string()]);
+        let quota = HashSet::new();
+        let env_errors = HashMap::new();
+        let blocks: HashMap<Env, Vec<IpAddrMask>> =
+            HashMap::from([(env(), vec!["10.88.0.0/24".parse().unwrap()])]);
+        let batch = Batch {
+            state: &state,
+            subscription_id: sub,
+            device_key: KEY,
+            peer_key: KEY,
+            limits: limits(0, 0),
+            now: Utc::now(),
+            quota_spent: &quota,
+            blocks: &blocks,
+            env_errors: &env_errors,
+        };
+
+        let decisions = plan(
+            &batch,
+            &[grant(vec![Tag::AmneziaPeer])],
+            &[target("ru")],
+            &[],
+        );
+        match &decisions[0] {
+            Decision::Create { address, .. } => {
+                assert_eq!(
+                    address.to_string(),
+                    "10.89.0.2",
+                    "a full sibling pool must not refuse the empty one"
+                );
+            }
+            other => panic!("expected a create in the empty pool, got {:?}", other),
+        }
+    }
+
+    /// The 10 % reserve still bites when THIS pool's own block is at budget.
+    #[test]
+    fn the_own_pools_reserve_is_still_enforced() {
+        let sub = Uuid::new_v4();
+        let dev = Uuid::new_v4();
+        let mut full = Vec::new();
+        for i in 2..=228u32 {
+            let mut row = peer_row(sub, dev, "eu", &format!("10.88.0.{}", i));
+            row.public_key = format!("CHANNEL{}", i);
+            full.push(row);
+        }
+        let mut state = state_with(device_row(sub, dev), full);
+        state
+            .pool_networks
+            .insert((env(), "eu".to_string()), vec!["10.88.0.0/24".to_string()]);
+        let quota = HashSet::new();
+        let env_errors = HashMap::new();
+        let blocks: HashMap<Env, Vec<IpAddrMask>> =
+            HashMap::from([(env(), vec!["10.88.0.0/24".parse().unwrap()])]);
+        let batch = Batch {
+            state: &state,
+            subscription_id: sub,
+            device_key: KEY,
+            peer_key: KEY,
+            limits: limits(0, 0),
+            now: Utc::now(),
+            quota_spent: &quota,
+            blocks: &blocks,
+            env_errors: &env_errors,
+        };
+
+        let decisions = plan(
+            &batch,
+            &[grant(vec![Tag::AmneziaPeer])],
+            &[target("eu")],
+            &[],
+        );
+        assert!(matches!(
+            &decisions[0],
+            Decision::Skip { reason, .. } if *reason == "no_free_address"
+        ));
+    }
+
+    /// Addresses outside the env's blocks (another env's rows that share the
+    /// used-set source) are not this pool's business either.
+    #[test]
+    fn foreign_addresses_do_not_count_against_the_pool() {
+        let sub = Uuid::new_v4();
+        let dev = Uuid::new_v4();
+        let mut rows = Vec::new();
+        for i in 2..=228u32 {
+            let mut row = peer_row(sub, dev, "eu", &format!("10.99.0.{}", i));
+            row.public_key = format!("CHANNEL{}", i);
+            rows.push(row);
+        }
+        let state = state_with(device_row(sub, dev), rows);
+        let quota = HashSet::new();
+        let env_errors = HashMap::new();
+        let blocks: HashMap<Env, Vec<IpAddrMask>> =
+            HashMap::from([(env(), vec!["10.88.0.0/24".parse().unwrap()])]);
+        let batch = Batch {
+            state: &state,
+            subscription_id: sub,
+            device_key: KEY,
+            peer_key: KEY,
+            limits: limits(0, 0),
+            now: Utc::now(),
+            quota_spent: &quota,
+            blocks: &blocks,
+            env_errors: &env_errors,
+        };
+
+        let decisions = plan(
+            &batch,
+            &[grant(vec![Tag::AmneziaPeer])],
+            &[target("eu")],
+            &[],
+        );
+        match &decisions[0] {
+            Decision::Create { address, .. } => {
+                assert_eq!(address.to_string(), "10.88.0.2");
+            }
+            other => panic!(
+                "foreign addresses must not exhaust the pool, got {:?}",
+                other
+            ),
+        }
     }
 }
