@@ -473,14 +473,18 @@ where
 
     match SyncOp::add_conn(&memory, &conn_id, conn.clone(), None, None, None, true).await {
         Ok(Status::Ok(id)) | Ok(Status::AlreadyExist(id)) => {
-            let msg = vec![conn.as_create_message(&conn_id)];
-            let topic = if conn.get_token().is_some() {
+            // A token conn lives on Auth and a pinned one on its node's Init
+            // topic; an unpinned env conn is broadcast by the helper below,
+            // which publishes the legacy topic and the protocol family in one
+            // go. Publishing the legacy topic here as well would duplicate it.
+            let single = if conn.get_token().is_some() {
                 Some(Topic::Auth)
             } else {
-                Some(conn.get_env().into())
+                None
             };
 
-            if let Some(topic) = topic {
+            if let Some(topic) = single {
+                let msg = vec![conn.as_create_message(&conn_id)];
                 let bytes = match rkyv::to_bytes::<_, 1024>(&msg) {
                     Ok(b) => b,
                     Err(e) => {
@@ -489,11 +493,7 @@ where
                     }
                 };
                 let _ = memory.publisher.send_binary(&topic, bytes.as_ref()).await;
-            }
-
-            // An unpinned create also rides the env broadcast; upgraded nodes
-            // hear it on their family topic instead of the legacy one.
-            if conn.get_token().is_none() {
+            } else {
                 memory.publish_conn_update_broadcast(&conn, &id).await;
             }
 

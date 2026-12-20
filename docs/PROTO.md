@@ -27,10 +27,41 @@ Each ZMQ message is a multipart message:
 |---|---|---|
 | `Auth` | `auth` | Hysteria2 token distribution and deletes. Consumed by the `auth` binary. |
 | `Metrics` | `metrics` | `MetricEnvelope` batches from nodes/auth to the API. |
-| `Updates(Env)` | `updates-<env>` | Protocol state changes targeted at nodes in a specific environment (`production`, `experimental`, `dev`, `ru`, `wl`, `gaming`, `bs`, `bs-prem`, `custom…`). |
-| `Init(uuid)` | `init-<uuid>` | Per-node initial sync requested by `POST /connections/sync`. |
+| `Entries` | `entries` | Per-client entry observations from nodes to the API. |
+| `Updates(Env)` | `updates-<env>` | **Legacy** env-wide broadcast of connection changes. Kept for nodes that predate the families; the api still publishes it next to the family topic. |
+| `UpdatesXray(Env)` | `updates-<env>-xray` | vless*/vmess/shadowsocks → the node's `XrayHandlerClient`. |
+| `UpdatesWg(Env)` | `updates-<env>-wg` | `Wireguard` → `WgApi`. |
+| `UpdatesAwg(Env)` | `updates-<env>-awg` | `AmneziaWg` + `AmneziaWgMobile` → `AwgInterface`. |
+| `Init(uuid)` | `init-<uuid>` | Per-node topic: pinned connections and the answers to `POST /connections/sync`. |
+| `PeersUpdates(Env, Option<String>)` | `peers-update-<env>[-<pool>]` | Live peer stream, narrowed to one pool when the node has one. |
+| `PeersInit(uuid)` | `peers-init-<uuid>` | Authoritative full peer set for one node: apply all, then prune. |
 
-A node subscribes to `updates-<node_env>` and `init-<node_uuid>`. The `auth` service subscribes to `auth` and `init-<auth_uuid>`.
+**Family topics (`updates-<env>-xray|wg|awg`) are the target state; `updates-<env>` is the bridge.**
+One family = one handler client a node can hold, so a node subscribes only to the families its own
+config declares (`connection_family_topics` in `bin/node/node.rs`) and never sees a protocol it
+cannot apply. The api publishes a change to the legacy topic **and** the family
+(`MemSync::publish_conn_update_broadcast`), which makes the rollout order-independent. Both sides
+have to drop the legacy topic in the **same release** once every node is on the family-aware build:
+
+- api: `publish_conn_update_broadcast` stops publishing `updates-<env>`; `delete_topics` stops
+  returning it as the primary topic;
+- node: `topics` in `bin/node/node.rs` stops pushing `settings.node.env.into()`.
+
+Until that release, do not "clean up" the legacy topic from one side only — a node on the old build
+hears nothing else. Every publish point must be checked when the schema changes:
+`grep -rn 'send_binary' src/bin/api`.
+
+A node subscribes to `init-<node_uuid>`, the families of its inbounds, `peers-update-<env>-<pool>`
+and `peers-init-<node_uuid>`. The `auth` service subscribes to `auth` and `init-<auth_uuid>`. The
+api subscribes to `metrics` and `entries`.
+
+### What a publish carries
+
+A delete must go to the family as an `Action::Delete` payload — reuse
+`MemSync::publish_family` with the already-serialized delete bytes. Do **not** route a delete
+through `publish_conn_update_broadcast`: that helper builds `as_update_message`, and a node treats
+`Update` exactly like `Create`, so the peer is re-created milliseconds after being removed.
+
 
 ## Message struct
 

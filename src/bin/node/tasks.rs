@@ -499,7 +499,6 @@ where
                             AmneziaWireguardPeerAttribute::AllowedIps(vec![awg.address.into()]),
                         ]);
 
-                        tracing::error!("{:#?}", peer);
                         awg_api.add_peer(peer).map_err(|e| {
                             Error::Custom(format!(
                                 "Failed to create AmneziaWG peer via netlink: {}",

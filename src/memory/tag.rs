@@ -23,6 +23,26 @@ use tokio_postgres::types::ToSql;
 #[archive_attr(derive(Clone, Debug))]
 #[archive(check_bytes)]
 #[postgres(name = "proto", rename_all = "snake_case")]
+/// Protocol tag as it travels on the bus and lives in the `proto` pg enum.
+///
+/// # DO NOT remove variants — retire them in place
+///
+/// `rkyv` numbers the variants by declaration order, so deleting one shifts
+/// every variant after it and an older node decodes a *different* protocol
+/// from the same bytes (silent, no error: discriminant 9 simply becomes
+/// `Hysteria2` where the sender meant `Mtproto`). A retired protocol keeps its
+/// variant as a tombstone and loses its code paths instead:
+///
+/// - `Mtproto` — retired. No inbound in the fleet, no live connection; the
+///   arm stays so `AmneziaWgMobile`, `AmneziaPeer` and `WireguardPeer` keep
+///   their discriminants.
+/// - `AmneziaWgMobile` — being retired. `connection_family_topics` still maps it
+///   to the `awg` family and nodes still serve the inbounds that exist, so the
+///   variant must stay until the last such inbound is gone.
+///
+/// Removing either one is only safe together with a snapshot-format bump and a
+/// fleet-wide upgrade in one window — say so in the release notes if it is ever
+/// done, because the failure mode is a wrong protocol, not a crash.
 pub enum ProtoTag {
     #[serde(rename = "VlessTcpReality")]
     VlessTcpReality,

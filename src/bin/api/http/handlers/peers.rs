@@ -827,9 +827,14 @@ async fn ensure_granted_creds<N, C, S>(
             Ok(_) => {
                 // Token connections (hysteria2) are broadcast on the auth topic:
                 // the auth service is what validates them. Node-enforced
-                // protocols (vless) must go to the env stream the node
-                // subscribes to, or the credential never reaches xray.
+                // protocols (vless) must go to the streams the nodes subscribe
+                // to — the legacy env broadcast AND the protocol family — or the
+                // credential never reaches xray on a fleet that has already
+                // stopped reading the family-less broadcast.
                 let _ = memory.publisher.send_binary(&topic, bytes.as_ref()).await;
+                if tag != fcore::Tag::Hysteria2 {
+                    memory.publish_family(&tag, &env, bytes.as_ref()).await;
+                }
 
                 tracing::info!(
                     subscription = %subscription_id,

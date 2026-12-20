@@ -461,25 +461,19 @@ where
                 Err(e) => return Err(format!("Serialization error: {}", e)),
             };
 
-            // A pinned conn exists only on its node; since a node treats
-            // Action::Create and Action::Update identically, the create
-            // must go to the pin's Init topic, not the env broadcast.
-            let topic = if conn.get_token().is_some() {
+            // Pinned and token conns get exactly one topic. An unpinned env conn
+            // has no single topic: the broadcast helper publishes the legacy
+            // topic and the protocol family together, so it must not be sent
+            // here as well — that would deliver the create twice.
+            let single = if conn.get_token().is_some() {
                 Some(Topic::Auth)
             } else {
-                match node_id {
-                    Some(pin) => Some(Topic::Init(pin)),
-                    None => Some(conn.get_env().into()),
-                }
+                node_id.map(Topic::Init)
             };
 
-            if let Some(topic) = topic {
+            if let Some(topic) = single {
                 let _ = memory.publisher.send_binary(&topic, bytes.as_ref()).await;
-            }
-
-            // An unpinned create also rides the env broadcast; upgraded nodes
-            // hear it on their family topic instead of the legacy one.
-            if conn.get_token().is_none() && node_id.is_none() {
+            } else {
                 memory.publish_conn_update_broadcast(&conn, &id).await;
             }
 

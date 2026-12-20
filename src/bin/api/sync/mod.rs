@@ -63,6 +63,11 @@ where
     /// topic (Auth / legacy only). Publishing failures are logged, not
     /// returned: the bus is fire-and-forget, a missed message heals via the
     /// periodic sync.
+    ///
+    /// This helper always builds an `Action::Update` payload and must never be
+    /// used on the delete path: a node applies Create and Update identically,
+    /// so an Update published right after a Delete resurrects the peer.
+    /// Deletes use [`MemSync::publish_family`] with their own serialized bytes.
     pub async fn publish_conn_update_broadcast<CC>(&self, conn: &CC, conn_id: &uuid::Uuid)
     where
         CC: ConnectionApiOperations + ConnectionBaseOperations + Send + Sync + 'static,
@@ -76,18 +81,23 @@ where
             if let Err(e) = self.publisher.send_binary(&topic, bytes.as_ref()).await {
                 tracing::error!("broadcast {} publish failed: {}", topic, e);
             }
+            self.publish_family(&tag, &env, bytes.as_ref()).await;
         } else {
             tracing::error!("broadcast serialize failed for {}", conn_id);
         }
+    }
 
-        if let Some(family) = Topic::family_for(&tag, &env) {
-            let messages = vec![conn.as_update_message(conn_id)];
-            if let Ok(bytes) = rkyv::to_bytes::<_, 1024>(&messages) {
-                if let Err(e) = self.publisher.send_binary(&family, bytes.as_ref()).await {
-                    tracing::error!("family {} publish failed: {}", family, e);
-                }
-            } else {
-                tracing::error!("family serialize failed for {}", conn_id);
+    /// Publish raw, already-serialized bytes to the family topic of `tag`.
+    ///
+    /// The caller owns the payload, so a delete reaches the family as a delete.
+    /// Publishing the topic alone is not enough to guess the action: nodes
+    /// apply Create and Update identically (`handle_message`), which is why a
+    /// delete path that reused the update helper silently re-created the peer
+    /// milliseconds after removing it.
+    pub async fn publish_family(&self, tag: &fcore::Tag, env: &fcore::Env, bytes: &[u8]) {
+        if let Some(family) = Topic::family_for(tag, env) {
+            if let Err(e) = self.publisher.send_binary(&family, bytes).await {
+                tracing::error!("family {} publish failed: {}", family, e);
             }
         }
     }

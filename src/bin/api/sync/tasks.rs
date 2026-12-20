@@ -126,6 +126,35 @@ where
     ) -> SyncResult<Vec<uuid::Uuid>>;
 }
 
+/// Topics a connection delete must be published to.
+///
+/// Returns the primary topic (pin/Auth/env broadcast) and, when the connection
+/// is neither pinned nor a token conn, the protocol family it must also reach.
+/// The family is a second topic rather than a replacement: a node upgraded to
+/// the families no longer reads the env broadcast for that tag, while a node
+/// that has not been rolled over reads only that broadcast.
+pub(crate) fn delete_topics(
+    pin: Option<uuid::Uuid>,
+    has_token: bool,
+    tag: fcore::Tag,
+    env: &fcore::Env,
+) -> (Topic, Option<Topic>) {
+    let primary = if has_token {
+        // H2 token conns stay on Auth; pinning is never exposed for H2.
+        Topic::Auth
+    } else {
+        match pin {
+            Some(pin) => Topic::Init(pin),
+            None => env.clone().into(),
+        }
+    };
+    let family = match (pin, has_token) {
+        (None, false) => Topic::family_for(&tag, env),
+        _ => None,
+    };
+    (primary, family)
+}
+
 /// Publish the ZMQ delete message for a connection. Shared by
 /// delete_connection and the tombstone rebroadcast task: the bus is
 /// fire-and-forget pub/sub, so a node that misses the one-shot delete keeps
@@ -157,37 +186,46 @@ where
         memory.conn_nodes.get(conn_id).copied()
     };
 
-    let topic = if conn.get_token().is_some() {
-        // H2 token conns stay on Auth; pinning is never exposed for H2.
-        Topic::Auth
-    } else {
-        match pin {
-            Some(pin) => Topic::Init(pin),
-            None => conn.get_env().into(),
-        }
-    };
+    let (topic, family) = delete_topics(
+        pin,
+        conn.get_token().is_some(),
+        conn.get_proto().proto(),
+        &conn.get_env(),
+    );
 
-    match rkyv::to_bytes::<_, 1024>(&msg) {
-        Ok(bytes) => {
-            info!("Publishing delete command to topic: {}", topic);
-            if let Err(e) = sync.publisher.send_binary(&topic, bytes.as_ref()).await {
-                error!(
-                    "NETWORK ERROR: Failed to send delete signal for {} to bus: {:?}",
-                    conn_id, e
-                );
-                return Err(SyncError::Zmq(e));
-            }
-        }
+    // One serialization for both topics: the family must receive the very same
+    // bytes, otherwise the delete turns into something else on the wire.
+    let bytes = match rkyv::to_bytes::<_, 1024>(&msg) {
+        Ok(bytes) => bytes,
         Err(e) => {
             error!("SERIALIZATION ERROR for connection {}: {:?}", conn_id, e);
             return Err(SyncError::RkyvSerialize(e));
         }
+    };
+
+    info!("Publishing delete command to topic: {}", topic);
+    if let Err(e) = sync.publisher.send_binary(&topic, bytes.as_ref()).await {
+        error!(
+            "NETWORK ERROR: Failed to send delete signal for {} to bus: {:?}",
+            conn_id, e
+        );
+        return Err(SyncError::Zmq(e));
     }
 
-    // A delete without a pin rides the env broadcast; upgraded nodes hear it
-    // on their family topic instead of the legacy one, so both get it.
-    if pin.is_none() && conn.get_token().is_none() {
-        sync.publish_conn_update_broadcast(conn, conn_id).await;
+    // An unpinned delete rides the env broadcast; a node upgraded to the family
+    // topics does not read that broadcast for this tag any more, so the same
+    // delete bytes go to the family as well. Publishing the *update* helper
+    // here (what this used to do) built an `Action::Update` payload, which a
+    // node applies exactly like Create — the peer came back milliseconds after
+    // being removed, on every node, legacy or upgraded.
+    if let Some(family) = family {
+        if let Err(e) = sync.publisher.send_binary(&family, bytes.as_ref()).await {
+            error!(
+                "NETWORK ERROR: Failed to send delete signal for {} to {}: {:?}",
+                conn_id, family, e
+            );
+            return Err(SyncError::Zmq(e));
+        }
     }
 
     Ok(())
@@ -1064,6 +1102,54 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_topics_reach_the_family_of_an_unpinned_conn() {
+        let env: fcore::Env = "0002".parse().expect("env parses");
+        let (primary, family) = delete_topics(None, false, fcore::Tag::AmneziaWgMobile, &env);
+        // The legacy broadcast is the primary topic — pre-upgrade nodes read it.
+        assert_eq!(primary, Topic::Updates(env.clone()));
+        // ...and the family, because an upgraded node no longer reads that one.
+        assert_eq!(family, Some(Topic::UpdatesAwg(env.clone())));
+
+        let (_, family) = delete_topics(None, false, fcore::Tag::VlessXhttpCdn, &env);
+        assert_eq!(family, Some(Topic::UpdatesXray(env)));
+    }
+
+    #[test]
+    fn delete_topics_keep_pins_and_tokens_single_topic() {
+        let env: fcore::Env = "0002".parse().expect("env parses");
+        let pin = uuid::Uuid::new_v4();
+
+        // A pinned conn exists on one node: Init only, no broadcast, no family.
+        let (primary, family) = delete_topics(Some(pin), false, fcore::Tag::AmneziaWg, &env);
+        assert_eq!(primary, Topic::Init(pin));
+        assert_eq!(family, None);
+
+        // Hysteria2 rides on Auth and has no family at all.
+        let (primary, family) = delete_topics(None, true, fcore::Tag::Hysteria2, &env);
+        assert_eq!(primary, Topic::Auth);
+        assert_eq!(family, None);
+    }
+
+    #[test]
+    fn delete_payload_is_a_delete_not_an_update() {
+        use fcore::ConnectionBaseOperations;
+        // The regression this guards: the delete path reused the update helper,
+        // so the family got `Action::Update`, which a node applies like Create.
+        let env: fcore::Env = "0002".parse().expect("env parses");
+        let addr: fcore::IpAddrMask = "10.77.14.84/32".parse().expect("addr parses");
+        let conn = Connection::new(
+            &env,
+            None,
+            fcore::Proto::new_awg_mobile(&fcore::WgParam::new(addr)),
+            None,
+        );
+        let id = uuid::Uuid::new_v4();
+        // `Action` carries no PartialEq; compare the wire names.
+        assert_eq!(conn.as_delete_message(&id).action.to_string(), "Delete");
+        assert_eq!(conn.as_update_message(&id).action.to_string(), "Update");
+    }
 
     #[test]
     fn test_connection_restorable_legacy_and_expired() {
