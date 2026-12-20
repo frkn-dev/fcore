@@ -265,4 +265,30 @@ impl PgReferral {
 
         Ok((row.get("invited"), row.get("granted_bytes")))
     }
+
+    /// What this subscription received as the *invited* side of a bonus.
+    ///
+    /// The referrer learns the size of his bonus from `stats`; the friend got
+    /// the same volume and, until this existed, had no way to see it: the
+    /// cabinet showed an active Super Duper plan with a quota but never said
+    /// where those gigabytes came from.
+    pub async fn received_bytes(&self, payer_subscription_id: Uuid) -> Result<i64> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_one(
+                r#"
+                -- Cast back to bigint: `sum` over bigint is `numeric` and
+                -- decoding that as i64 panics the worker.
+                SELECT COALESCE(sum(value_bytes), 0)::bigint AS received_bytes
+                FROM referral_rewards
+                WHERE payer_subscription_id = $1
+                "#,
+                &[&payer_subscription_id],
+            )
+            .await?;
+
+        Ok(row.get("received_bytes"))
+    }
 }

@@ -130,6 +130,12 @@ pub struct SubscriptionResponse {
     pub referral_bonus_bytes: i64,
     #[serde(default)]
     pub referral_invited: i64,
+    /// The same bonus seen from the invited side: how much Super Duper this
+    /// subscription received because it paid through a friend's code. Without
+    /// it the friend's cabinet showed a Super Duper quota with no explanation
+    /// of where it came from. Older backends omit the field, which reads as 0.
+    #[serde(default)]
+    pub referral_received_bytes: i64,
     /// Free gift traffic of the same campaign: the cabinet shows
     /// «Вам добавлено N ГБ бесплатно». It is already folded into the live
     /// metered grant, so this is a receipt, not an extra balance. Older

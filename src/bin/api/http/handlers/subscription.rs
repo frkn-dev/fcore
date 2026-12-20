@@ -533,6 +533,16 @@ where
                 (0, 0)
             }
         };
+    // The invited side of the same ledger: the friend paid through somebody's
+    // code and got gigabytes for it, and the cabinet has to say so — otherwise
+    // his Super Duper plan appears from nowhere.
+    let referral_received_bytes = match memory.db.referral().received_bytes(sub_id).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!("subscription {} referral received read failed: {}", sub_id, e);
+            0
+        }
+    };
 
     let gift_days = match memory.db.sub().gift_days(&sub_id).await {
         Ok(days) => days,
@@ -968,6 +978,7 @@ where
         gift_days,
         referral_bonus_bytes,
         referral_invited,
+        referral_received_bytes,
         gift_bytes,
     };
 
@@ -1907,6 +1918,7 @@ mod tests {
             gift_days: 0,
             referral_bonus_bytes: 0,
             referral_invited: 0,
+            referral_received_bytes: 0,
             gift_bytes: 0,
         };
 
