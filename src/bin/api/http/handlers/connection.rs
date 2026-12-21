@@ -885,6 +885,9 @@ where
             } else if msg.contains("not found")
                 || msg.contains("not active")
                 || msg.contains("IP out of range")
+                // A protocol the product withdrew is a client error, not a
+                // server fault: mtproto is retired and must answer 400.
+                || msg.contains("is retired")
             {
                 Ok(http::bad_request(&msg))
             } else {
