@@ -77,9 +77,6 @@ pub enum TagReq {
     #[serde(alias = "hysteria2", alias = "Hysteria2")]
     Hysteria2,
 
-    #[serde(alias = "mtproto", alias = "Mtproto")]
-    Mtproto,
-
     /// Every protocol the subscription serves — a kind=all share feed has no
     /// proto selector of its own: the link shares the owner's whole set.
     #[serde(alias = "all", alias = "All")]
@@ -132,7 +129,6 @@ impl TagReq {
             TagReq::VlessGrpcReality => vec![Tag::VlessGrpcReality],
             TagReq::VlessXhttpReality => vec![Tag::VlessXhttpReality],
             TagReq::VlessXhttpCdn => vec![Tag::VlessXhttpCdn],
-            TagReq::Mtproto => vec![Tag::Mtproto],
             // A kind=all share feed has no proto selector of its own: the
             // link shares the owner's whole set.
             TagReq::AllProtos => vec![
@@ -167,7 +163,9 @@ impl TagReq {
             // per device, and the family selector only keeps this mapping
             // total for callers that group tags.
             Tag::WireguardPeer => TagReq::Wireguard,
-            Tag::Mtproto => TagReq::Mtproto,
+            // Mtproto is retired: it has no feed of its own any more. The tag
+            // still maps to the whole set so the match stays total.
+            Tag::Mtproto => TagReq::AllProtos,
             #[allow(unreachable_patterns)]
             _ => TagReq::AllProtos,
         }
@@ -756,7 +754,6 @@ impl SubscriptionInfoRequest {
             VlessGrpcReality => [Txt, Base64, Clash].into(),
             VlessXhttpReality => [Txt, Base64, Clash].into(),
             VlessXhttpCdn => [Txt, Base64, Clash].into(),
-            Mtproto => [].into(),
             // A kind=all share feed is the owner's whole set: same formats
             // the owner feed allows.
             AllProtos => [Txt, Base64, Clash].into(),
@@ -933,10 +930,13 @@ mod tests {
             assert!(req.validate().is_ok(), "clash rejected for proto={proto}");
         }
 
-        // Sanity: protocols without a clash renderer stay rejected.
+        // Sanity: protocols without a clash renderer stay rejected. Mtproto is
+        // retired outright — `proto=mtproto` no longer even parses.
         let qs = format!("id={}&format=clash&env=all&proto=mtproto", id);
-        let req: SubscriptionInfoRequest = serde_urlencoded::from_str(&qs).unwrap();
-        assert!(req.validate().is_err());
+        assert!(
+            serde_urlencoded::from_str::<SubscriptionInfoRequest>(&qs).is_err(),
+            "proto=mtproto must not parse any more"
+        );
     }
 
     fn node_request_json(extra: &str) -> serde_json::Value {

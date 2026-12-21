@@ -115,9 +115,16 @@ pub enum ProtoTag {
     Wireguard,
     AmneziaWg,
     Hysteria2,
-    Mtproto,
+    Mtproto,          // retired tombstone — see below
+    AmneziaWgMobile,  // retiring tombstone — see below
 }
 ```
+
+**Retired variants stay in the enum on purpose.** `rkyv` numbers variants by
+declaration order, so deleting one shifts every variant after it and an older
+node decodes a *different* protocol from the same bytes — silently, with no
+error. `Mtproto` and `AmneziaWgMobile` are therefore tombstones: the variants
+remain, their code paths (creation, inbound, config section) are gone.
 
 String form on the wire matches the variant name exactly (`"Wireguard"`, `"VlessTcpReality"`, etc.).
 
@@ -129,7 +136,7 @@ String form on the wire matches the variant name exactly (`"Wireguard"`, `"Vless
 | AmneziaWG | `AmneziaWg` | `wg` | Same shape as WireGuard; applied via netlink. |
 | Shadowsocks | `Shadowsocks` | `password` | Handled by the Xray handler. |
 | Hysteria2 | `Hysteria2` | `token` | External auth provider validates this token. Messages use the `auth` topic. |
-| MTProto | `Mtproto` | `secret` | Stored in the connection; no per-message ZMQ payload is currently sent. |
+| MTProto | `Mtproto` | `secret` | **Retired.** No inbound in the fleet, no live connection, no creation path; the variant stays for rkyv discriminants only. |
 | VLESS/Vmess (Xray) | `VlessTcpReality`, `VlessGrpcReality`, `VlessXhttpReality`, `VlessXhttpCdn`, `Vmess` | `tag` only | The Xray inbound tag selects the handler. No per-connection keys. |
 
 ## JSON examples (illustrative)
@@ -291,40 +298,6 @@ Expected display output for a Create:
   "conn_id": "17865be5-e18b-40d6-b5af-e1c4d51ff50a",
   "action": "ResetStat",
   "tag": "Hysteria2"
-}
-```
-
-### MTProto
-
-```json
-// Create
-{
-  "conn_id": "17865be5-e18b-40d6-b5af-e1c4d51ff50a",
-  "action": "Create",
-  "tag": "Mtproto",
-  "secret": "random-secret-15"
-}
-
-// Update
-{
-  "conn_id": "17865be5-e18b-40d6-b5af-e1c4d51ff50a",
-  "action": "Update",
-  "tag": "Mtproto",
-  "secret": "new-secret"
-}
-
-// Delete
-{
-  "conn_id": "17865be5-e18b-40d6-b5af-e1c4d51ff50a",
-  "action": "Delete",
-  "tag": "Mtproto"
-}
-
-// ResetStat
-{
-  "conn_id": "17865be5-e18b-40d6-b5af-e1c4d51ff50a",
-  "action": "ResetStat",
-  "tag": "Mtproto"
 }
 ```
 

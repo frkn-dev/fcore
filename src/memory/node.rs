@@ -22,7 +22,6 @@ use crate::config::inbound::Settings as XraySettings;
 use crate::config::amnezia_wg::AmneziaWgSettings;
 
 use crate::config::inbound::{Inbound, InboundResponse};
-use crate::config::mtproto::MtprotoSettings;
 use crate::config::settings::NodeConfig;
 
 #[cfg(feature = "wireguard")]
@@ -417,7 +416,6 @@ impl Node {
         #[cfg(feature = "amnezia-wg")] awg_peers_config: Option<AmneziaWgSettings>,
         #[cfg(feature = "wireguard")] wg_peers_config: Option<WireguardSettings>,
         h2_config: Option<H2Settings>,
-        mtproto_config: Option<MtprotoSettings>,
     ) -> Self {
         let now = Utc::now();
         let mut inbounds: HashMap<Tag, Inbound> = HashMap::new();
@@ -514,21 +512,6 @@ impl Node {
                         wg: wg_peers_config,
                         h2: None,
                         mtproto_secret: None,
-                    },
-                );
-            }
-
-            if let Some(ref config) = mtproto_config {
-                inbounds.insert(
-                    Tag::Mtproto,
-                    Inbound {
-                        port: config.port,
-                        tag: Tag::Mtproto,
-                        stream_settings: None,
-                        wg: None,
-                        awg: None,
-                        h2: None,
-                        mtproto_secret: Some(config.secret[0].key.clone()),
                     },
                 );
             }

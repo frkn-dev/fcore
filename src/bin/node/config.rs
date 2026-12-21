@@ -41,8 +41,6 @@ pub struct ServiceSettings {
     pub wg_peers: WgConfig,
     #[serde(default)]
     pub h2: H2Config,
-    #[serde(default)]
-    pub mtproto: MtprotoConfig,
     pub node: NodeConfigRaw,
     #[serde(default)]
     pub api: ApiAccessConfig,
@@ -170,12 +168,9 @@ pub struct AmneziaWgConfig {
     pub keepalive: Option<u16>,
 }
 
-#[derive(Clone, Default, Debug, Deserialize)]
-pub struct MtprotoConfig {
-    #[serde(default = "default_disabled")]
-    pub enabled: bool,
-    pub path: String,
-}
+/// Mtproto is retired. The struct is gone from `Config`; a leftover `[mtproto]`
+/// section in a node config is simply ignored (serde ignores unknown tables),
+/// so an un-updated config keeps starting.
 
 #[cfg(test)]
 mod snapshot_cfg_tests {

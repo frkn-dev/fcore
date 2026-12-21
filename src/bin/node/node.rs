@@ -25,7 +25,7 @@ use fcore::{
     MetricBuffer, Node as MemNode, Publisher, Result, SnapshotManager, Subscriber, Tag, Topic,
 };
 
-use fcore::{H2Settings, Hysteria2Settings, MtprotoSettings, NodeConfig, Settings};
+use fcore::{H2Settings, Hysteria2Settings, NodeConfig, Settings};
 
 use super::config::ServiceSettings;
 use super::http::{ApiRequests, SyncOutcome};
@@ -332,12 +332,9 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
         None
     };
 
-    // Init Mtproto
-    let mtproto_config = if settings.mtproto.enabled {
-        Some(MtprotoSettings::from_file(&settings.mtproto.path))
-    } else {
-        None
-    };
+    // Mtproto is retired: the node no longer builds its inbound, so the tag is
+    // never announced and the api never offers the protocol. The variant stays
+    // in `ProtoTag`/`Proto` for rkyv discriminants only.
 
     let node_config = NodeConfig::from_raw(settings.node.clone());
 
@@ -356,7 +353,6 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
         #[cfg(feature = "wireguard")]
         wg_peers_config,
         h2_config,
-        mtproto_config,
     );
 
     let topic_init: Topic = settings.node.env.clone().into();

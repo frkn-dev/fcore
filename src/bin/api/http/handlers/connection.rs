@@ -424,9 +424,12 @@ where
             let token = uuid::Uuid::new_v4();
             Proto::Hysteria2 { token }
         }
+        // Mtproto is retired: no inbound in the fleet, no live connection, and
+        // the node no longer announces the tag. The `ProtoTag::Mtproto` and
+        // `Proto::Mtproto` variants stay (rkyv discriminants — see
+        // `src/memory/tag.rs`), but nothing may mint a new one.
         Tag::Mtproto => {
-            let secret = utils::generate_random_password(15);
-            Proto::Mtproto { secret }
+            return Err("mtproto is retired and cannot be created".to_string());
         }
         // Peer protocols live in `peers`, not in `connections`: the client
         // owns the key pair and the api assigns the address, so a legacy

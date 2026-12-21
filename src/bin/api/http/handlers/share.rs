@@ -1453,7 +1453,8 @@ pub(crate) fn shared_sub_tag(raw: &str) -> Option<fcore::Tag> {
         "vlessxhttpcdn" => Some(fcore::Tag::VlessXhttpCdn),
         "vmess" => Some(fcore::Tag::Vmess),
         "shadowsocks" | "ss" => Some(fcore::Tag::Shadowsocks),
-        "mtproto" => Some(fcore::Tag::Mtproto),
+        // "mtproto" is not accepted: the protocol is retired. The `Mtproto`
+        // tag still exists for rkyv discriminants, but no share may name it.
         _ => None,
     }
 }

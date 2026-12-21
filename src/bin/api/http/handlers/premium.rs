@@ -17,7 +17,7 @@ use super::admin::AdminSubscriptionTraffic;
 use super::subscription::build_subscription_traffic;
 
 use fcore::{
-    http::helpers as http, Connection, ConnectionApiOperations, ConnectionBaseOperations,
+    http::{helpers as http, MyRejection}, Connection, ConnectionApiOperations, ConnectionBaseOperations,
     ConnectionStorageApiOperations, ConnectionStorageBaseOperations, Env, IpAddrMask,
     MetricStorage, NodeStorageOperations, Proto, Status, Subscription, SubscriptionOperations,
     SubscriptionStorageOperations, Tag, Topic, WgKeys, WgParam,
@@ -458,9 +458,14 @@ where
                 let token = Uuid::new_v4();
                 Proto::Hysteria2 { token }
             }
+            // Mtproto is retired — see the create path. Kept total, never used.
             Tag::Mtproto => {
-                let secret = fcore::utils::generate_random_password(15);
-                Proto::Mtproto { secret }
+                return Err(warp::reject::custom(MyRejection(Box::new(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "mtproto is retired and cannot be created",
+                    ),
+                ))));
             }
         }
     };
