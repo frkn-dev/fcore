@@ -151,6 +151,9 @@ pub struct PeerPrepareRequest {
 #[derive(Clone, Debug, Deserialize)]
 pub struct PeerResyncRequest {
     pub subscription_id: Uuid,
+    /// A share recipient's link. Absent for the owner's own devices.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
     /// Recorded by the caller for support; the tunnel is found by the key.
     #[serde(default)]
     pub device_uid: Option<Uuid>,
@@ -166,6 +169,9 @@ pub struct PeerResyncRequest {
 #[derive(Clone, Debug, Deserialize)]
 pub struct PeerListRequest {
     pub subscription_id: Uuid,
+    /// A share recipient's link. Absent for the owner's own devices.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
     #[serde(default)]
     pub device_uid: Option<Uuid>,
 }
@@ -175,17 +181,26 @@ pub struct PeerListRequest {
 #[derive(Clone, Debug, Deserialize)]
 pub struct PeerDeleteRequest {
     pub subscription_id: Uuid,
+    /// A share recipient's link. Absent for the owner's own devices.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
     pub peer_id: Uuid,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct DeviceListRequest {
     pub subscription_id: Uuid,
+    /// A share recipient's link. Absent for the owner's own devices.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct DeviceUpdateRequest {
     pub subscription_id: Uuid,
+    /// A share recipient's link. Absent for the owner's own devices.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
     pub device_id: Uuid,
     pub device_name: Option<String>,
 }
@@ -193,6 +208,9 @@ pub struct DeviceUpdateRequest {
 #[derive(Clone, Debug, Deserialize)]
 pub struct DeviceDeleteRequest {
     pub subscription_id: Uuid,
+    /// A share recipient's link. Absent for the owner's own devices.
+    #[serde(default)]
+    pub auth_data: Option<serde_json::Value>,
     pub device_id: Uuid,
 }
 
@@ -1702,12 +1720,22 @@ where
         };
 
     // A share recipient may only mint inside the segments its link hands out.
-    let share = match super::share::resolve_share_auth(&memory, req.auth_data.as_ref()).await {
+    // The body id may be the owner's uuid with the link in `auth_data`, or the
+    // link itself, as clients up to 4.8.14.237 send it.
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(reply) => return Box::new(reply),
     };
+    let subscription_id = owner.subscription_id;
+    let share = owner.share;
     if let Some(auth) = &share {
-        if auth.owner != req.subscription_id || !auth.allows_env(&env) {
+        if !auth.allows_env(&env) {
             return refusal_reply(Refusal::PeerNotFound);
         }
         if let Some(max) = auth.max_devices {
@@ -1742,7 +1770,7 @@ where
     let known = {
         let mem = memory.memory.read().await;
         mem.subscriptions
-            .find_by_id(&req.subscription_id)
+            .find_by_id(&subscription_id)
             .map(|sub| !sub.is_deleted())
     };
     match known {
@@ -1752,7 +1780,7 @@ where
             let exists = memory
                 .db
                 .sub()
-                .exists_any(&req.subscription_id)
+                .exists_any(&subscription_id)
                 .await
                 .unwrap_or(false);
             return refusal_reply(if exists {
@@ -1767,7 +1795,7 @@ where
 
     let device = match ensure_device(
         &memory,
-        req.subscription_id,
+        subscription_id,
         req.device_uid,
         req.device_name.as_deref(),
         None,
@@ -1783,7 +1811,7 @@ where
     // Grant decides whether this env/protocol is allowed at all.
     let grant = {
         let mem = memory.memory.read().await;
-        mem.peers_state.grant(&req.subscription_id, &env).cloned()
+        mem.peers_state.grant(&subscription_id, &env).cloned()
     };
     let now = Utc::now();
     if let Err(refusal) = peers::check_grant(grant.as_ref().map(grant_of).as_ref(), proto, now) {
@@ -1795,7 +1823,7 @@ where
         // The whole subscription, not this env: a volume package is spent by
         // any plane the customer uses, so a v1 tunnel in `dev` must block a new
         // peer on the shard exactly like a peer would.
-        match db.used_bytes_all(req.subscription_id).await {
+        match db.used_bytes_all(subscription_id).await {
             Ok(used) if used >= limit => return refusal_reply(Refusal::QuotaExhausted),
             Ok(_) => {}
             Err(e) => return db_error("used_bytes_all", e),
@@ -1821,7 +1849,7 @@ where
             .cloned()
     };
     match existing {
-        Some(existing) if existing.subscription_id == req.subscription_id => {
+        Some(existing) if existing.subscription_id == subscription_id => {
             let cards = {
                 let mem = memory.memory.read().await;
                 // The caller's card is a peer card (hysteria2 is refused in
@@ -1843,7 +1871,7 @@ where
 
     let (per_device, per_subscription) = {
         let mem = memory.memory.read().await;
-        mem.peers_state.limits_for(&req.subscription_id)
+        mem.peers_state.limits_for(&subscription_id)
     };
     let limits = Limits::resolve(default_limits, per_device, per_subscription);
     // The peer cap is per physical device **per pool**: three tunnels in one
@@ -1860,7 +1888,7 @@ where
             ),
             mem.peers_state
                 .peers
-                .counts(&req.subscription_id, &device.id)
+                .counts(&subscription_id, &device.id)
                 .1 as i64,
         )
     };
@@ -1937,7 +1965,7 @@ where
         match db
             .insert_peer(
                 device.id,
-                req.subscription_id,
+                subscription_id,
                 &env,
                 proto.tag(),
                 &public_key,
@@ -2040,14 +2068,19 @@ where
     }
     // A recipient's request acts on the owner's subscription through the link:
     // its segments are the only ones on offer, and its device cap is the cap.
-    let share = match super::share::resolve_share_auth(&memory, req.auth_data.as_ref()).await {
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(reply) => return Box::new(reply),
     };
+    let share = owner.share;
+    let subscription_id = owner.subscription_id;
     if let Some(auth) = &share {
-        if auth.owner != req.subscription_id {
-            return refusal_reply(Refusal::PeerNotFound);
-        }
         if let Some(max) = auth.max_devices {
             let others = memory
                 .db
@@ -2069,7 +2102,7 @@ where
     let known = {
         let mem = memory.memory.read().await;
         mem.subscriptions
-            .find_by_id(&req.subscription_id)
+            .find_by_id(&subscription_id)
             .map(|sub| !sub.is_deleted())
     };
     match known {
@@ -2079,7 +2112,7 @@ where
             let exists = memory
                 .db
                 .sub()
-                .exists_any(&req.subscription_id)
+                .exists_any(&subscription_id)
                 .await
                 .unwrap_or(false);
             return refusal_reply(if exists {
@@ -2092,7 +2125,7 @@ where
 
     let device = match ensure_device(
         &memory,
-        req.subscription_id,
+        subscription_id,
         req.device_uid,
         req.device_name.as_deref(),
         req.platform.as_deref(),
@@ -2114,7 +2147,7 @@ where
         let mem = memory.memory.read().await;
         mem.peers_state
             .access
-            .of_sub(&req.subscription_id)
+            .of_sub(&subscription_id)
             .into_iter()
             .cloned()
             .collect()
@@ -2130,13 +2163,13 @@ where
     // `hysteria2`/`vless` cards are built from a connection token that a v2
     // client never creates itself: mint what the grant allows before reading
     // the credentials, otherwise those cards are dropped in `pool_cards`.
-    ensure_granted_creds(&memory, &req.subscription_id, &grants).await;
+    ensure_granted_creds(&memory, &subscription_id, &grants).await;
 
     let (cards, limits) = {
         let mem = memory.memory.read().await;
-        let creds = card_creds(&mem.connections, &req.subscription_id);
+        let creds = card_creds(&mem.connections, &subscription_id);
         let cards = cards_for_grants(&mem.nodes, &grants, &creds);
-        let (per_device, per_subscription) = mem.peers_state.limits_for(&req.subscription_id);
+        let (per_device, per_subscription) = mem.peers_state.limits_for(&subscription_id);
         (
             cards,
             Limits::resolve(default_limits, per_device, per_subscription),
@@ -2255,7 +2288,7 @@ where
             if let Some(limit) = grant.traffic_limit {
                 // Subscription-wide, like the create check and `over_quota_grants`:
                 // one package, whichever plane the customer burns it through.
-                match db.used_bytes_all(req.subscription_id).await {
+                match db.used_bytes_all(subscription_id).await {
                     Ok(used) if used >= limit => {
                         quota_spent.insert(env.clone());
                     }
@@ -2280,7 +2313,7 @@ where
         let mem = memory.memory.read().await;
         let batch = Batch {
             state: &mem.peers_state,
-            subscription_id: req.subscription_id,
+            subscription_id: subscription_id,
             device_key: &device.public_key,
             peer_key: &req.public_key,
             limits,
@@ -2349,7 +2382,7 @@ where
                     match db
                         .insert_peer(
                             device.id,
-                            req.subscription_id,
+                            subscription_id,
                             &target.env,
                             target.proto.tag(),
                             &req.public_key,
@@ -2470,6 +2503,20 @@ where
         return refusal_reply(Refusal::BadPublicKey);
     }
 
+    // A recipient reconnects through its link: same owner, its own tunnels.
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    let subscription_id = owner.subscription_id;
+    let share_token = owner.share_token().map(|token| token.to_string());
+
     // The in-memory map holds live rows only, so a blocked account looks
     // exactly like an id that was never issued. Ask the database before
     // answering "not found" — a customer who just got closed must not be told
@@ -2477,7 +2524,7 @@ where
     let known = {
         let mem = memory.memory.read().await;
         mem.subscriptions
-            .find_by_id(&req.subscription_id)
+            .find_by_id(&subscription_id)
             .map(|sub| !sub.is_deleted())
     };
     match known {
@@ -2487,7 +2534,7 @@ where
             let exists = memory
                 .db
                 .sub()
-                .exists_any(&req.subscription_id)
+                .exists_any(&subscription_id)
                 .await
                 .unwrap_or(false);
             return refusal_reply(if exists {
@@ -2513,8 +2560,14 @@ where
             .peers
             .live()
             .into_iter()
-            .filter(|row| row.subscription_id == req.subscription_id)
+            .filter(|row| row.subscription_id == subscription_id)
             .filter(|row| row.public_key == req.public_key)
+            // A recipient re-announces its own tunnels only: the owner's own
+            // rows carry no `share_token` and stay invisible to the link.
+            .filter(|row| match &share_token {
+                Some(token) => row.share_token.as_deref() == Some(token.as_str()),
+                None => true,
+            })
             .filter(|row| resync_matches(row, requested.as_ref()))
             .collect()
     };
@@ -2525,7 +2578,7 @@ where
         // that allocates one, and the client falls back to it.
         tracing::info!(
             "peers: resync asked for a key with no live tunnel (subscription {}, pools {:?})",
-            req.subscription_id,
+            subscription_id,
             requested
         );
         return refusal_reply(Refusal::PeerNotFound);
@@ -2551,7 +2604,7 @@ where
     tracing::info!(
         "peers: resync re-announced {} tunnel(s) of subscription {} (pools {:?}, device {})",
         rows.len(),
-        req.subscription_id,
+        subscription_id,
         requested,
         req.device_uid
             .map(|uid| uid.to_string())
@@ -2584,7 +2637,21 @@ where
     S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
 {
     let db = memory.db.peers();
-    let subscription_id = req.subscription_id;
+    // A recipient lists its own tunnels through its link; the owner's rows stay
+    // out of reach, or a shared subscription would expose every device.
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    let subscription_id = owner.subscription_id;
+    let share_token = owner.share_token().map(|token| token.to_string());
+
     let device_filter = match req.device_uid {
         Some(uid) => match db.device_by_uid(subscription_id, uid).await {
             Ok(Some(device)) => Some(device.id),
@@ -2599,7 +2666,14 @@ where
         .await
     {
         Ok(rows) => {
-            let peers: Vec<PeerView> = rows.iter().map(peer_view).collect();
+            let peers: Vec<PeerView> = rows
+                .iter()
+                .filter(|row| match &share_token {
+                    Some(token) => row.share_token.as_deref() == Some(token.as_str()),
+                    None => true,
+                })
+                .map(peer_view)
+                .collect();
             json_reply(200, "ok", serde_json::json!({ "peers": peers }))
         }
         Err(e) => db_error("peers_of", e),
@@ -2667,13 +2741,31 @@ where
     S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
 {
     let db = memory.db.peers();
+    // A recipient revokes only the tunnels its own link minted.
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    let subscription_id = owner.subscription_id;
+    let share_token = owner.share_token().map(|token| token.to_string());
     let peer_id = req.peer_id;
     let peer = {
         let mem = memory.memory.read().await;
         mem.peers_state.peers.get(&peer_id).cloned()
     };
     match peer {
-        Some(peer) if peer.subscription_id == req.subscription_id => {
+        Some(peer)
+            if peer.subscription_id == subscription_id
+                && match &share_token {
+                    Some(token) => peer.share_token.as_deref() == Some(token.as_str()),
+                    None => true,
+                } => {
             match db.revoke_peer(peer_id, peers::REVOKE_USER).await {
                 Ok(true) => {
                     memory
@@ -2712,10 +2804,42 @@ where
         + PartialEq,
     S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
 {
-    match memory.db.peers().devices(req.subscription_id).await {
+    // A recipient sees the devices its link provisioned, not the owner's.
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    let subscription_id = owner.subscription_id;
+    let share_devices: Option<HashSet<Uuid>> = match owner.share_token() {
+        Some(token) => {
+            let mem = memory.memory.read().await;
+            Some(
+                mem.peers_state
+                    .peers
+                    .live()
+                    .into_iter()
+                    .filter(|row| row.share_token.as_deref() == Some(token))
+                    .map(|row| row.device_id)
+                    .collect(),
+            )
+        }
+        None => None,
+    };
+
+    match memory.db.peers().devices(subscription_id).await {
         Ok(rows) => {
             let devices: Vec<DeviceView> = rows
                 .into_iter()
+                .filter(|(row, _)| match &share_devices {
+                    Some(allowed) => allowed.contains(&row.id),
+                    None => true,
+                })
                 .map(|(row, live)| device_view(&row, live.max(0) as usize))
                 .collect();
             json_reply(200, "ok", serde_json::json!({ "devices": devices }))
@@ -2742,9 +2866,34 @@ where
     S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
 {
     let db = memory.db.peers();
+    // A recipient renames only a device its own link provisioned.
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    let subscription_id = owner.subscription_id;
     let device_id = req.device_id;
+    if let Some(token) = owner.share_token() {
+        let owned = {
+            let mem = memory.memory.read().await;
+            mem.peers_state
+                .peers
+                .live()
+                .into_iter()
+                .any(|row| row.device_id == device_id && row.share_token.as_deref() == Some(token))
+        };
+        if !owned {
+            return refusal_reply(Refusal::DeviceNotFound);
+        }
+    }
     match db.device_by_id(device_id).await {
-        Ok(Some(device)) if device.subscription_id == req.subscription_id => {
+        Ok(Some(device)) if device.subscription_id == subscription_id => {
             match db
                 .rename_device(device_id, req.device_name.as_deref())
                 .await
@@ -2793,9 +2942,34 @@ where
     S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
 {
     let db = memory.db.peers();
+    // A recipient deletes only a device its own link provisioned.
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(reply) => return Box::new(reply),
+    };
+    let subscription_id = owner.subscription_id;
     let device_id = req.device_id;
+    if let Some(token) = owner.share_token() {
+        let owned = {
+            let mem = memory.memory.read().await;
+            mem.peers_state
+                .peers
+                .live()
+                .into_iter()
+                .any(|row| row.device_id == device_id && row.share_token.as_deref() == Some(token))
+        };
+        if !owned {
+            return refusal_reply(Refusal::DeviceNotFound);
+        }
+    }
     match db.device_by_id(device_id).await {
-        Ok(Some(device)) if device.subscription_id == req.subscription_id => {
+        Ok(Some(device)) if device.subscription_id == subscription_id => {
             // Revoke before deleting: the FK cascade drops the rows without
             // publishing, and the nodes would keep the peers until restart.
             let doomed: Vec<PeerRow> = {
@@ -2867,16 +3041,21 @@ where
     let subscription_id = req.subscription_id;
 
     // A share recipient reads the owner's cards through the link, limited to
-    // the segments the owner ticked. Any other body id is a miss.
-    let share = match super::share::resolve_share_auth(&memory, req.auth_data.as_ref()).await {
+    // the segments the owner ticked. The body id may be the owner's uuid (with
+    // the link in `auth_data`) or the link itself, as clients up to 4.8.14.237
+    // send it.
+    let owner = match super::share::resolve_request_owner(
+        &memory,
+        req.subscription_id,
+        req.auth_data.as_ref(),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(reply) => return Box::new(reply),
     };
-    if let Some(auth) = &share {
-        if auth.owner != subscription_id {
-            return refusal_reply(Refusal::PeerNotFound);
-        }
-    }
+    let subscription_id = owner.subscription_id;
+    let share = owner.share;
 
     let db = memory.db.peers();
     let grants: Vec<AccessRow> = {

@@ -355,15 +355,23 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
         h2_config,
     );
 
-    let topic_init: Topic = settings.node.env.clone().into();
-    let topic_updates: Topic = settings.node.uuid.into();
+    // `init-<uuid>` carries the answer to `POST /connections/sync` and anything
+    // pinned to this node.
+    //
+    // The legacy env-wide `updates-<env>` is deliberately NOT subscribed any
+    // more. Every connection message now travels on its protocol family
+    // (`updates-<env>-xray|wg|awg`); hysteria2 goes to `auth`, peers to their own
+    // topics. The api still publishes the legacy topic for nodes that have not
+    // been rolled over yet, so dropping it here is safe and is what finishes the
+    // migration — nodes first, then the api stops publishing it.
+    let topic_init: Topic = settings.node.uuid.into();
 
     // Peer topics are separate from the connection stream. The live stream is
     // scoped to this node's pool (`peers-update-<env>-<pool>`): the same device
     // key holds one address per pool, and a node must only hear about the pool
     // it serves. A config without a pool keeps the env-wide topic and the
     // env-wide snapshot — that is the pre-pool generation.
-    let mut topics = vec![topic_updates, topic_init];
+    let mut topics = vec![topic_init];
 
     // Connection families follow the inbounds the node actually serves: one
     // family = one handler a node can hold, so a node hears only the protocols

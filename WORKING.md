@@ -24,6 +24,17 @@
 
 ## Активные
 
+### deepseek-v4.1 · share-подписка отдаёт AWG (v2-плоскость) — ЭКСКЛЮЗИВ
+- время: 22.12 01:10 МСК
+- ветка: `feature/peers` (общее дерево)
+- файлы: `src/bin/api/http/handlers/share.rs` (резолюция токена из `subscription_id`),
+  `src/bin/api/http/handlers/peers.rs` (`locations`, `peers`, `prepare`, `resync`, `list`, `delete` — эффективный owner-id + фильтр по `share_token`)
+- что: клиент до 4.8.14.237 шлёт share-токен ВМЕСТО subscription_id и не шлёт `auth_data.share_token`
+  → `/v1/locations` возвращал 0 карточек, AWG у получателя share был недоступен. Сервер теперь
+  принимает обе формы и резолвит owner-id по токену; туннели/списки получателя ограничены его
+  `share_token`, чужие не видны и не удаляются.
+- закончу: после сборки на build01 и выката на api (ждёт «ок»)
+
 ### deepseek-v4.1 · трафик-стата в ЛК (api-часть) — ЭКСКЛЮЗИВ, выкачено 06.12 04:05
 - файлы: `src/bin/api/postgres/traffic.rs` (фикс `env_totals_for_subscription` + новый `env_last_active`),
   `src/http/response.rs` (`EnvTrafficInfo.last_active`), `src/bin/api/http/handlers/subscription.rs`

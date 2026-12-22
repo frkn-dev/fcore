@@ -26,6 +26,13 @@ impl Publisher {
 
         publisher.set_sndhwm(1000)?;
 
+        // Mirror image of the subscriber side: the api pings its subscribers so
+        // a dead one is dropped instead of silently accumulating, and a live but
+        // quiet one keeps its pipe verified. ZMTP PING/PONG needs nothing on the
+        // peer, so this is safe against every node build in the fleet.
+        publisher.set_heartbeat_ivl(crate::zmq::subscriber::HEARTBEAT_IVL_MS)?;
+        publisher.set_heartbeat_timeout(crate::zmq::subscriber::HEARTBEAT_TIMEOUT_MS)?;
+
         let mut i = 0;
         loop {
             let result = if is_bind {

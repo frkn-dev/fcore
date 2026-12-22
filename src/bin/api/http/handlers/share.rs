@@ -346,6 +346,19 @@ where
     else {
         return Ok(None);
     };
+    load_share_auth(memory, raw).await.map(Some)
+}
+
+/// Loads and validates one whole-subscription link by its raw token.
+async fn load_share_auth<N, C, S>(
+    memory: &MemSync<N, C, S>,
+    raw: &str,
+) -> Result<ShareAuth, warp::reply::Response>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations + ConnectionBaseOperations + Sync + Send + Clone + 'static,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static,
+{
     let Some(token) = normalize_share_token(raw) else {
         return Err(share_not_found());
     };
@@ -379,12 +392,92 @@ where
         return Err(subscription_expired_response(None));
     }
 
-    Ok(Some(ShareAuth {
+    Ok(ShareAuth {
         token,
         owner: row.subscription_id,
         scope_envs: scope_envs_of(&row),
         max_devices: row.max_devices,
-    }))
+    })
+}
+
+/// Who a v2 request acts for: the owner's subscription plus, when the caller is
+/// a share recipient, the link that scopes it.
+pub(crate) struct RequestOwner {
+    pub subscription_id: uuid::Uuid,
+    pub share: Option<ShareAuth>,
+}
+
+impl RequestOwner {
+    /// The link the caller holds, for filtering rows it may see or revoke.
+    pub(crate) fn share_token(&self) -> Option<&str> {
+        self.share.as_ref().map(|auth| auth.token.as_str())
+    }
+}
+
+/// Resolves the effective owner of a v2 (peers) request.
+///
+/// Two client generations exist and both must work:
+///
+/// * current clients put the owner's subscription id in `subscription_id` and
+///   the link in `auth_data.share_token`;
+/// * clients up to 4.8.14.237 put the share token itself in `subscription_id`
+///   and send no `auth_data` at all. A shared-subscription token is a
+///   dashless uuid, so it deserializes into `subscription_id` without an
+///   error and every lookup then missed — which is why a share recipient saw
+///   no cards at all.
+///
+/// `Err(reply)` is the uniform `share_not_found` for a token that is not a
+/// live whole-subscription link, and the auth answer for one whose owner no
+/// longer pays.
+pub(crate) async fn resolve_request_owner<N, C, S>(
+    memory: &MemSync<N, C, S>,
+    subscription_id: uuid::Uuid,
+    auth_data: Option<&serde_json::Value>,
+) -> Result<RequestOwner, warp::reply::Response>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations + ConnectionBaseOperations + Sync + Send + Clone + 'static,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static,
+{
+    if let Some(share) = resolve_share_auth(memory, auth_data).await? {
+        // The body id must name the token's owner; the token itself is also
+        // accepted, because that is the same thing written the way an older
+        // client writes it.
+        let token_as_id = share.token == subscription_id.simple().to_string();
+        if share.owner != subscription_id && !token_as_id {
+            return Err(share_not_found());
+        }
+        return Ok(RequestOwner {
+            subscription_id: share.owner,
+            share: Some(share),
+        });
+    }
+
+    // No link in `auth_data`: the body id may still BE a link. Only when it is
+    // not a known subscription — a real id always wins over a token that
+    // happens to share its spelling. The database answers `exists_any` for a
+    // deleted subscription too, so a blocked owner is never mistaken for a
+    // link.
+    let known_subscription = memory
+        .db
+        .sub()
+        .exists_any(&subscription_id)
+        .await
+        .unwrap_or(false);
+    if !known_subscription {
+        let hex = subscription_id.simple().to_string();
+        if let Ok(share) = load_share_auth(memory, &hex).await {
+            return Ok(RequestOwner {
+                subscription_id: share.owner,
+                share: Some(share),
+            });
+        }
+    }
+
+    Ok(RequestOwner {
+        subscription_id,
+        share: None,
+    })
 }
 
 // ============================================================================
