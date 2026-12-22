@@ -368,6 +368,13 @@ pub struct ServiceConfig {
     pub wireguard_network: IpAddrMask,
     #[serde(default = "default_wg_network")]
     pub amnezia_wireguard_network: IpAddrMask,
+    /// Envs, which still have nodes on a pre-family build, so the env-wide
+    /// legacy `updates-<env>` topic must keep flowing for them.
+    ///
+    /// Absent — publish it everywhere (the behaviour of every build before the
+    /// migration). `[]` — stop it for the whole fleet. A list — only those envs.
+    #[serde(default)]
+    pub legacy_topic_envs: Option<Vec<String>>,
     /// Dedicated pool for AmneziaWgMobile (e.g. 10.77.0.0/16) so mobile
     /// clients avoid the CGNAT range. Without it AmneziaWgMobile
     /// connections cannot be created.
