@@ -2286,15 +2286,19 @@ where
 
         if let Some(grant) = grants_as_grant.iter().find(|grant| &grant.env == env) {
             if let Some(limit) = grant.traffic_limit {
-                // Subscription-wide, like the create check and `over_quota_grants`:
-                // one package, whichever plane the customer burns it through.
-                match db.used_bytes_all(subscription_id).await {
+                // Per env, exactly like the cut in `over_quota_grants`
+                // (`t.env = g.env`). The two must agree: the aggregate used to
+                // be subscription-wide here, so a subscription holding 1 GiB on
+                // two envs was cut at 1 GiB of tunnels on each but refused a new
+                // config once the total passed 1 GiB — the customer paid for two
+                // gigabytes and lost configs after the first.
+                match db.pack_used(subscription_id, env).await {
                     Ok(used) if used >= limit => {
                         quota_spent.insert(env.clone());
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        tracing::error!("peers: prepare used_bytes_all for {} failed: {}", env, e);
+                        tracing::error!("peers: prepare pack_used for {} failed: {}", env, e);
                         env_errors.insert(env.clone(), "db");
                     }
                 }
