@@ -149,9 +149,11 @@ pub struct SubscriptionResponse {
     /// which reads as `false`.
     #[serde(default)]
     pub trial: bool,
-    /// Total volume the trial grants: the sum of its live grants' limits. A
-    /// trial runs on several shards with one gigabyte each, and what the
-    /// landing promised is the sum, not one shard's share. `None` for a
+    /// The volume the trial is sold as: the cap of one metered trial grant.
+    ///
+    /// A trial is issued on two parks with a gigabyte each, but every surface
+    /// names one gigabyte — the landing, the welcome letter and the cabinet —
+    /// and the second park is a shard detail nobody accounts for. `None` for a
     /// non-trial subscription and for an unmetered trial.
     #[serde(default)]
     pub trial_limit_bytes: Option<i64>,

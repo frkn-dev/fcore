@@ -256,16 +256,21 @@ pub fn live_metered_grant<'a>(
 }
 
 /// What the access is, when it is a free trial: whether the subscription holds
-/// a live `trial` grant, and how much volume the trial granted in total.
+/// a live `trial` grant, and the volume the trial is sold as.
 ///
 /// Neither question is answerable from `plans` or `limit_bytes`: a trial grant
-/// carries **no plan** (`plan` is NULL), so both plan rows read «не подключён»,
-/// and the row-level limit is one shard's share while the landing promises the
-/// sum over the trial's shards. The cabinet says «Триал» and «0 из 2 ГБ» from
-/// this, instead of guessing from a short `expires_at`.
+/// carries **no plan** (`plan` is NULL), so both plan rows read «не подключён».
+///
+/// The volume is **one shard's cap, not the sum over the trial's shards.** A
+/// trial is issued on two parks with a gigabyte each, but only one gigabyte is
+/// what the landing, the welcome letter and the cabinet say — and the
+/// peer-creation gate reads the total across parks against a single grant's
+/// limit anyway, so «2 ГБ» was a number the account could not reliably spend.
+/// The owner's call: the second park is a shard detail, name one gigabyte
+/// everywhere.
 pub fn trial_totals(grants: &[&AccessRow], now: DateTime<Utc>) -> (bool, Option<i64>) {
     let mut trial = false;
-    let mut total: i64 = 0;
+    let mut cap: i64 = 0;
     for grant in grants {
         if !grant.sources.iter().any(|source| source == "trial") {
             continue;
@@ -279,10 +284,10 @@ pub fn trial_totals(grants: &[&AccessRow], now: DateTime<Utc>) -> (bool, Option<
         }
         trial = true;
         if let Some(limit) = grant.traffic_limit {
-            total += limit;
+            cap = cap.max(limit);
         }
     }
-    (trial, (total > 0).then_some(total))
+    (trial, (cap > 0).then_some(cap))
 }
 
 /// Per-plan view for the cabinet and the app.
@@ -689,10 +694,11 @@ mod tests {
         assert_eq!(public_sources(&sources), vec!["payment".to_string()]);
     }
 
-    /// A trial grants one gigabyte per shard and carries no plan, so the total
-    /// is the sum over its grants and nothing else may be counted into it.
+    /// A trial grants one gigabyte per shard and carries no plan. What we name
+    /// is that one gigabyte, not the sum: the second park stays where it is, but
+    /// no surface promises it.
     #[test]
-    fn a_trial_is_recognised_by_its_source_and_summed_over_shards() {
+    fn a_trial_is_recognised_by_its_source_and_named_by_one_shard() {
         let now = Utc::now();
         let su = Env::Named("super-duper".to_string());
         let mut trial = grant("", su, Some(now + chrono::Duration::hours(20)), Some(GIB));
@@ -706,8 +712,8 @@ mod tests {
         let trial_rows = vec![trial.clone(), second, paid.clone()];
         assert_eq!(
             trial_totals(&trial_rows.iter().collect::<Vec<_>>(), now),
-            (true, Some(2 * GIB)),
-            "two trial shards add up, the paid pack stays out"
+            (true, Some(GIB)),
+            "two trial shards are still one gigabyte on every surface, and the paid pack stays out"
         );
 
         // A paid-only subscription is not a trial, and its cap is none of our
