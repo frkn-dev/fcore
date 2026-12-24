@@ -2224,15 +2224,13 @@ impl PgPeers {
                 INSERT INTO peer_traffic
                     (peer_id, subscription_id, env, period, bucket, uplink_bytes, downlink_bytes)
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                ON CONFLICT (peer_id, period, bucket) DO UPDATE
+                ON CONFLICT (peer_id, subscription_id, period, bucket) DO UPDATE
                 SET uplink_bytes = peer_traffic.uplink_bytes + EXCLUDED.uplink_bytes,
                     downlink_bytes = peer_traffic.downlink_bytes + EXCLUDED.downlink_bytes,
-                    -- A tunnel handed over to another subscription of the same
-                    -- device keeps its bucket row (the key is peer+period+bucket),
-                    -- so without this the day's traffic stayed booked to the old
-                    -- subscription: the new one never saw a `day` row, `used_bytes`
-                    -- stayed 0 and its quota could not count down.
-                    subscription_id = EXCLUDED.subscription_id,
+                    -- The subscription is part of the key (migration 0042), so a
+                    -- tunnel handed over to another subscription of the same
+                    -- device stops spending the old one's bucket and starts its
+                    -- own: the old row keeps what it carried up to the hand-over.
                     updated_at = now()
                 "#,
                 &[
@@ -2564,30 +2562,42 @@ impl PgPeers {
             .collect())
     }
 
-    /// Live grants whose traffic limit is already reached. The aggregate is the
-    /// same one `used_bytes_all` reports (daily rows), so a peer tunnel is cut at
-    /// exactly the number the client was shown.
+    /// Live grants whose subscription has already spent its volume cap.
     ///
-    /// The sum spans EVERY env on purpose. A volume grant is one package for the
-    /// whole subscription: a Super Duper buyer whose client still runs the old
-    /// v1 connections burns the package through `dev`, not through the grant's
-    /// own env, and a per-env sum would never see it.
+    /// The cap is the **largest** metered grant of the subscription and the usage
+    /// is the total across every metered env, because that is the pair the client
+    /// is shown: a trial is issued as one gigabyte across two parks (so two 1 GiB
+    /// grants, one cap), and a volume pack is one cap on one shard. Comparing a
+    /// per-env sum against each grant's own limit — what this did before — cut the
+    /// v1 connections of an over-spent trial while its peer tunnels kept serving:
+    /// the page and the email said «traffic is over», the servers kept working.
     pub async fn over_quota_grants(&self) -> Result<Vec<(Uuid, Env)>> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;
 
         let sql = format!(
             r#"
+                WITH metered AS (
+                    SELECT subscription_id,
+                           max(traffic_limit) AS cap
+                      FROM subscription_access
+                     WHERE revoked_at IS NULL
+                       AND traffic_limit IS NOT NULL
+                       AND traffic_limit > 0
+                     GROUP BY subscription_id
+                )
                 SELECT g.subscription_id, g.env
                   FROM subscription_access g
+                  JOIN metered m ON m.subscription_id = g.subscription_id
                  WHERE g.revoked_at IS NULL
                    AND g.traffic_limit IS NOT NULL
-                   -- Same window and the same exclusions as `used_bytes_all`.
-                   AND COALESCE(({pack}), 0) >= g.traffic_limit
+                   -- Same window and the same exclusions as `used_bytes_all`,
+                   -- summed over every metered env of the subscription.
+                   AND COALESCE(({pack}), 0) >= m.cap
                 "#,
             pack = pack_used_sql(
                 "g.subscription_id",
-                &pack_env_predicate("g.subscription_id", "t.env = g.env")
+                &pack_env_predicate("g.subscription_id", &metered_envs_sql("g.subscription_id"))
             )
         );
 

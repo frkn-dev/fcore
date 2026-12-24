@@ -917,6 +917,13 @@ where
         crate::plans::live_metered_limit(&grants.iter().collect::<Vec<_>>(), Utc::now());
     let traffic_exhausted = !holds_standard
         && (live_metered.is_some_and(|limit| limit > 0 && used_bytes >= limit)
+            // The api itself cut a grant for quota (or soft-deleted the v1
+            // connections of a burned package): that is the state the cabinet and
+            // the «traffic is over» letter talk about, and it must survive the
+            // revoke — otherwise a spent trial falls back to «Активна» with a
+            // future `expires_at` while its access is already gone.
+            || cut_v1
+            || cut_v2
             || (grants.is_empty()
                 && plan_kind.to_string() == "lite"
                 && (limit.map(|l| l > 0 && used_bytes >= l).unwrap_or(false) || cut_v1 || cut_v2)));
