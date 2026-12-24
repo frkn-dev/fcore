@@ -255,6 +255,15 @@ pub fn live_metered_grant<'a>(
         .find(|grant| grant.traffic_limit.is_some() && grant_is_active(grant, 0, now))
 }
 
+/// Sources that mean «this access was paid for». A trial grant stops being a
+/// trial the moment one of them lands on the subscription: `POST
+/// /subscription/{id}/plan` extends the trial row **in place** and unions
+/// `sources`, so `trial` would survive a purchase for ever and the cabinet would
+/// keep saying «Триал» to a customer who has already paid.
+pub fn is_paid_source(source: &str) -> bool {
+    matches!(source, "payment" | "manual" | "support") || source.starts_with(PAYMENT_MARKER_PREFIX)
+}
+
 /// What the access is, when it is a free trial: whether the subscription holds
 /// a live `trial` grant, and the volume the trial is sold as.
 ///
@@ -268,7 +277,20 @@ pub fn live_metered_grant<'a>(
 /// limit anyway, so «2 ГБ» was a number the account could not reliably spend.
 /// The owner's call: the second park is a shard detail, name one gigabyte
 /// everywhere.
+///
+/// A live paid grant on the subscription ends the trial as far as any surface is
+/// concerned — that is what makes the «Триал» plate disappear after a renewal,
+/// whether the purchase extended the trial row (union of `sources`) or created a
+/// second grant on another shard.
 pub fn trial_totals(grants: &[&AccessRow], now: DateTime<Utc>) -> (bool, Option<i64>) {
+    let paid = grants.iter().any(|grant| {
+        grant.sources.iter().any(|source| is_paid_source(source))
+            && grant.expires_at.map_or(true, |at| at > now)
+    });
+    if paid {
+        return (false, None);
+    }
+
     let mut trial = false;
     let mut cap: i64 = 0;
     for grant in grants {
@@ -709,11 +731,35 @@ mod tests {
         second.env = Env::Ru;
 
         let paid = grant(LITE, Env::Wl, None, Some(10 * GIB));
-        let trial_rows = vec![trial.clone(), second, paid.clone()];
+        let trial_only = vec![trial.clone(), second.clone()];
         assert_eq!(
-            trial_totals(&trial_rows.iter().collect::<Vec<_>>(), now),
+            trial_totals(&trial_only.iter().collect::<Vec<_>>(), now),
             (true, Some(GIB)),
-            "two trial shards are still one gigabyte on every surface, and the paid pack stays out"
+            "two trial shards are still one gigabyte on every surface"
+        );
+
+        // A purchase of any plan ends the trial on every surface — this is what
+        // makes the «Триал» plate disappear after a renewal. The trial row may
+        // still carry `trial` in its sources (a plan bought into the same row
+        // unions them) and the trial grant may outlive the purchase: the paid
+        // grant decides.
+        let mut unioned = trial.clone();
+        unioned.sources = vec![
+            "trial".to_string(),
+            "payment".to_string(),
+            "pay:abc".to_string(),
+        ];
+        let paid_over_trial = vec![unioned, second];
+        assert_eq!(
+            trial_totals(&paid_over_trial.iter().collect::<Vec<_>>(), now),
+            (false, None),
+            "a renewed trial is no longer a trial"
+        );
+        let trial_plus_standard = vec![trial.clone(), paid.clone()];
+        assert_eq!(
+            trial_totals(&trial_plus_standard.iter().collect::<Vec<_>>(), now),
+            (false, None),
+            "a second paid grant on another shard ends the trial too"
         );
 
         // A paid-only subscription is not a trial, and its cap is none of our

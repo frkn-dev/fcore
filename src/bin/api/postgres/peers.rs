@@ -2194,6 +2194,7 @@ impl PgPeers {
                 ON CONFLICT (peer_id) DO UPDATE
                 SET uplink = peer_watermarks.uplink + EXCLUDED.uplink,
                     downlink = peer_watermarks.downlink + EXCLUDED.downlink,
+                    subscription_id = EXCLUDED.subscription_id,
                     last_persist_at = EXCLUDED.last_persist_at,
                     updated_at = now()
                 WHERE peer_watermarks.last_persist_at <= $7
@@ -2226,6 +2227,12 @@ impl PgPeers {
                 ON CONFLICT (peer_id, period, bucket) DO UPDATE
                 SET uplink_bytes = peer_traffic.uplink_bytes + EXCLUDED.uplink_bytes,
                     downlink_bytes = peer_traffic.downlink_bytes + EXCLUDED.downlink_bytes,
+                    -- A tunnel handed over to another subscription of the same
+                    -- device keeps its bucket row (the key is peer+period+bucket),
+                    -- so without this the day's traffic stayed booked to the old
+                    -- subscription: the new one never saw a `day` row, `used_bytes`
+                    -- stayed 0 and its quota could not count down.
+                    subscription_id = EXCLUDED.subscription_id,
                     updated_at = now()
                 "#,
                 &[
