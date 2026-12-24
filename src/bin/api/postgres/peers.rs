@@ -2354,6 +2354,61 @@ impl PgPeers {
         Ok(row.as_ref().map(peer_from_row))
     }
 
+    /// Hands a live tunnel over to another subscription of the same physical
+    /// device.
+    ///
+    /// One key holds one tunnel per (env, pool) across every subscription, so a
+    /// device that already has that pool's tunnel cannot mint a second one when
+    /// it starts using a different subscription: the create path would answer
+    /// `key_taken` forever. The address and the key stay, only the owner
+    /// changes — no node has to be reconfigured, and the traffic that follows
+    /// is booked to the subscription the device actually uses.
+    ///
+    /// The subscription's plane marker moves with it (`v1` → `v2`), exactly as
+    /// on a fresh insert: a subscription holding peer tunnels must not stay
+    /// counted as v1. `None` means the row was revoked meanwhile or the label
+    /// is already taken on the receiving device.
+    pub async fn rebind_peer(
+        &self,
+        peer_id: Uuid,
+        device_id: Uuid,
+        subscription_id: Uuid,
+    ) -> Result<Option<PeerRow>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_opt(
+                &format!(
+                    r#"
+                    WITH upd AS (
+                        UPDATE peers
+                           SET device_id = $2, subscription_id = $3
+                         WHERE id = $1 AND revoked_at IS NULL
+                     RETURNING *
+                    ), mark AS (
+                        UPDATE subscriptions s
+                           SET plane = CASE
+                                         WHEN EXISTS (
+                                             SELECT 1 FROM connections c
+                                              WHERE c.subscription_id = s.id
+                                                AND c.is_deleted = false)
+                                         THEN 'dual' ELSE 'v2' END,
+                               v2_since = COALESCE(s.v2_since, now())
+                         WHERE s.id = $3
+                           AND (s.plane IS NULL OR s.plane = 'v1')
+                           AND EXISTS (SELECT 1 FROM upd)
+                    )
+                    SELECT {PEER_COLUMNS} FROM upd
+                    "#
+                ),
+                &[&peer_id, &device_id, &subscription_id],
+            )
+            .await?;
+
+        Ok(row.as_ref().map(peer_from_row))
+    }
+
     /// Revokes every live tunnel minted under one share link and returns the
     /// rows, so the caller can announce the removals to the nodes. This is the
     /// difference between "the link stopped answering" and "the friend lost

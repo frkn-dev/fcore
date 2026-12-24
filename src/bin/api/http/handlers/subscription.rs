@@ -941,6 +941,14 @@ where
         Utc::now(),
     );
 
+    // A trial grant carries no plan (`plan` is NULL), so nothing above tells a
+    // consumer that this access is a trial: both plan rows read «не подключён»
+    // and `limit_bytes` is one shard's share of the volume. Stating the trial
+    // here is what lets the cabinet say «Триал» and show «0 из 2 ГБ» — the sum
+    // over the trial's live grants, which is what the landing promised.
+    let (trial, trial_limit_bytes) =
+        crate::plans::trial_totals(&grants.iter().collect::<Vec<_>>(), Utc::now());
+
     let sub_resp = SubscriptionResponse {
         id: sub_id,
         expires,
@@ -980,6 +988,8 @@ where
         referral_invited,
         referral_received_bytes,
         gift_bytes,
+        trial,
+        trial_limit_bytes,
     };
 
     Ok(Box::new(warp::reply::json(&sub_resp)))
@@ -1920,6 +1930,8 @@ mod tests {
             referral_invited: 0,
             referral_received_bytes: 0,
             gift_bytes: 0,
+            trial: false,
+            trial_limit_bytes: None,
         };
 
         let value = serde_json::to_value(&response).unwrap();

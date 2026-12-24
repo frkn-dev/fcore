@@ -156,6 +156,18 @@ fn default_listen_address() -> Ipv4Addr {
     "127.0.0.1".parse().unwrap()
 }
 
+fn default_support_email() -> String {
+    "support@frkn.org".to_string()
+}
+
+fn default_billing_email() -> String {
+    "billing@frkn.org".to_string()
+}
+
+fn default_telegram_url() -> String {
+    "https://t.me/frkn_org".to_string()
+}
+
 fn default_log_level() -> String {
     "debug".to_string()
 }
@@ -421,7 +433,19 @@ pub struct ServiceConfig {
     pub updates_endpoint_zmq: String,
     pub subscription_title: String,
     pub support_contact: String,
+    /// Публичный сайт: им же строятся `{base_url}/install`, `/subscription?id=`
+    /// и ссылки клиентских карточек (`store_endpoint`). Домен меняется здесь,
+    /// без пересборки — когда `frkn.org` режется TSPU по SNI, ставим зеркало.
     pub base_url: String,
+    /// Контакты в карточках Amnezia gateway: раньше были хардкодом в
+    /// `handlers/amnezia.rs`, теперь — конфиг с теми же значениями по умолчанию.
+    #[serde(default = "default_support_email")]
+    pub support_email: String,
+    #[serde(default = "default_billing_email")]
+    pub billing_email: String,
+    /// Telegram-канал/бот из `support_info` карточки (не путать с `support_contact`).
+    #[serde(default = "default_telegram_url")]
+    pub telegram_url: String,
     /// Public base URL of this api (feed links like /sub/<token>). Falls
     /// back to base_url when unset.
     #[serde(default)]

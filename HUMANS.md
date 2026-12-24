@@ -1,6 +1,16 @@
 # HUMANS.md
 
 ## Current
+- **22.12: share-подписка отдаёт AWG получателю (0.7.116, выкачено).** Клиент до 4.8.14.237 шлёт
+  share-токен вместо `subscription_id` и не передаёт `auth_data.share_token` — `/v1/locations`
+  отвечал 200 с нулём карточек, и у получателя ссылки в списке оставались только hysteria2/vless.
+  Теперь владелец резолвится из `auth_data.share_token` **или** из самого `subscription_id`
+  (`resolve_request_owner` в `handlers/share.rs`); настоящая подписка всегда выигрывает у токена,
+  совпавшего по написанию. Share-скоуп (`share_token`) доведён до `peers/list`, `peers/delete`,
+  `peers/resync`, `devices/list|update|delete`: получатель видит и удаляет только своё. Сборка
+  build01, sha `fe4deb61…`, тесты 143 passed. Выкачено, бэкап `/opt/api/api.bak-0.7.115-20261222-055435`.
+  Живьём: 237-форма → 8 карточек / 6 AWG (было 0), `prepare` через токен выдал 6 туннелей,
+  отзыв ссылки их снял. Не закоммичено.
 - **11.12: prune v1 больше не трогает env родителей-реселлеров (0.7.86, выкачено).** Dry-run prune
   показал: у детей-юзеров реселлера нет `scope_env`, их коннекты висят в env родителя
   (`custompersonaldbe10c74…`, 81 коннект на 40 подписок), а `connections_to_prune` защищал только

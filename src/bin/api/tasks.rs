@@ -2266,9 +2266,31 @@ where
         // «нода молчит» должно переживать рестарт api.
         let mut last_persist = std::time::Instant::now();
 
+        // После рестарта api хранилище метрик пустое, и нода, у которой связь с
+        // api оборвалась ДО рестарта, не имеет здесь ни одного heartbeat. Без
+        // затравки такая нода становится Offline навсегда и исчезает из выдачи,
+        // хотя клиенты её обслуживают. Последние heartbeat-ы лежат в PG (их туда
+        // пишет ветка last_persist ниже), поэтому берём точку отсчёта оттуда.
+        let mut db_heartbeats: std::collections::HashMap<uuid::Uuid, i64> = self
+            .sync
+            .db
+            .alerts()
+            .load_heartbeats()
+            .await
+            .map(|rows| rows.into_iter().collect())
+            .unwrap_or_default();
+        let mut last_seed = std::time::Instant::now();
+
         loop {
             interval.tick().await;
             tracing::debug!("Running node heartbeat monitor task");
+
+            if last_seed.elapsed() >= Duration::from_secs(300) {
+                if let Ok(rows) = self.sync.db.alerts().load_heartbeats().await {
+                    db_heartbeats = rows.into_iter().collect();
+                }
+                last_seed = std::time::Instant::now();
+            }
 
             let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -2298,7 +2320,10 @@ where
             };
 
             for (node_id, env, current_status) in nodes_snapshot {
-                let last_heartbeat_opt = self.metrics.get_last_heartbeat(&node_id);
+                let last_heartbeat_opt = self
+                    .metrics
+                    .get_last_heartbeat(&node_id)
+                    .or_else(|| db_heartbeats.get(&node_id).copied());
                 let is_offline = match last_heartbeat_opt {
                     Some(ts) => (now_ms - ts) > threshold_ms,
                     None => true,

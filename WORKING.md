@@ -24,16 +24,32 @@
 
 ## Активные
 
-### deepseek-v4.1 · share-подписка отдаёт AWG (v2-плоскость) — ЭКСКЛЮЗИВ
-- время: 22.12 01:10 МСК
-- ветка: `feature/peers` (общее дерево)
-- файлы: `src/bin/api/http/handlers/share.rs` (резолюция токена из `subscription_id`),
-  `src/bin/api/http/handlers/peers.rs` (`locations`, `peers`, `prepare`, `resync`, `list`, `delete` — эффективный owner-id + фильтр по `share_token`)
-- что: клиент до 4.8.14.237 шлёт share-токен ВМЕСТО subscription_id и не шлёт `auth_data.share_token`
-  → `/v1/locations` возвращал 0 карточек, AWG у получателя share был недоступен. Сервер теперь
-  принимает обе формы и резолвит owner-id по токену; туннели/списки получателя ограничены его
-  `share_token`, чужие не видны и не удаляются.
-- закончу: после сборки на build01 и выката на api (ждёт «ок»)
+### deepseek-v4.1 · триал в ЛК: пилюля «Триал», 0/2 ГБ, кнопки «Купить» — 24.12 07:03 → 08:25, ГОТОВО, выкачено
+- файлы: `src/http/response.rs` (`trial`, `trial_limit_bytes` в `SubscriptionResponse`),
+  `src/bin/api/plans.rs` (`trial_totals(grants, now)` + тест), `src/bin/api/http/handlers/subscription.rs`
+- зачем: у триального гранта `plan = NULL`, поэтому api не говорил кабинету, что это триал:
+  обе строки тарифов «не подключён», `limit_bytes` = 1 ГиБ (одна парковка), ЛК не мог показать
+  «0 / 2 ГБ» и писал «Почти истекла» + «продлите сейчас» живому триалу.
+- **на проде 0.7.121**, sha `e06bcd6f0b04…`, бэкап `/opt/api/api.bak-0.7.120-20261224-082129`;
+  тесты `plans::` 15 passed. Вместе с моими тремя файлами уехала чужая незакоммиченная работа из этого
+  дерева: hand-over пира между подписками (`rebind_peer`, `peers/prepare.rs`) — её в 0.7.120 не было
+  (`strings | grep -c 'rebind_peer'` = 0, в 0.7.121 = 2), и правки labels/base_url, которые в 0.7.120
+  уже были. Сборка 28м15с на build01, дерево `/root/build/ffcore-trial`.
+- не закоммичено (общий `git commit` ждёт «ок»)
+
+### deepseek-v4.1 · нода не уходит в офлайн из-за heartbeat — 24.12 04:0x
+- файлы: `src/bin/api/tasks.rs` (`monitor_node_heartbeats`: затравка из PG + порог статуса)
+- конфиг прода `/opt/api/config.toml`: `heartbeat_node_offline_threshold_sec` 300 → 43200 (12 ч),
+  бэкап `/opt/api/config.toml.bak-12h-20261224-0350`; api перезапущен, v0.7.118
+- зачем: heartbeat — это поток нода→api. Оборвался поток — api объявлял ноду Offline и выкидывал
+  её из выдачи, хотя клиенты продолжали обслуживаться. Алерты отдельные (`alerts.offline_threshold_sec`),
+  их не трогали: о падении узнаём по-прежнему за 10 минут.
+- собрано на build01: `cargo build --release --bin api --no-default-features`, версия **0.7.119**, sha
+  `d56c1da0e8c417a9ef1baf8477731b5dd620201f82d34242d699262ebeea9214` (22 242 400 Б)
+- выкачено 24.12 05:54 (бэкап `/opt/api/api.bak-0.7.118-20261224-055426`), `Ok (v0.7.119)`
+- **приёмка:** после рестарта 0 переходов в Offline; 3 ноды `shaky-blue.ptr.network` с heartbeat
+  4.7 ч назад остаются `online` — до фикса они были бы Offline
+- не закоммичено (жду «ок» на коммит)
 
 ### deepseek-v4.1 · трафик-стата в ЛК (api-часть) — ЭКСКЛЮЗИВ, выкачено 06.12 04:05
 - файлы: `src/bin/api/postgres/traffic.rs` (фикс `env_totals_for_subscription` + новый `env_last_active`),
@@ -86,6 +102,19 @@
 ---
 
 ## История
+
+- **deepseek-v4.1 · share-подписка отдаёт AWG (0.7.116)** — 22.12 01:10 → 06:00 МСК, ветка
+  `feature/peers`. Файлы: `src/bin/api/http/handlers/{share.rs,peers.rs}`, `Cargo.toml`.
+  Клиент до 4.8.14.237 кладёт share-токен В `subscription_id` и не шлёт `auth_data` — `/v1/locations`
+  отвечал 200 с нулём карточек, поэтому получатель share видел только hysteria2/vless, без AWG.
+  Добавлен `resolve_request_owner()`: владелец резолвится из `auth_data.share_token` ИЛИ из самого
+  `subscription_id`; настоящая подписка всегда выигрывает у совпадающего по написанию токена
+  (`exists_any`). Share-скоуп доведён до `peers/list`, `peers/delete`, `peers/resync`,
+  `devices/list|update|delete` — получатель видит и удаляет только туннели/устройства своего
+  `share_token`. Сборка build01, sha `fe4deb61…`, `cargo test --lib` 143 passed. **Выкачено**
+  0.7.116 на api, бэкап `/opt/api/api.bak-0.7.115-20261222-055435`. Живьём: 237-форма
+  (токен вместо id) даёт 8 карточек / 6 AWG (было 0), `prepare` через токен выдал 6 AWG-туннелей,
+  отзыв ссылки снял их (`share_revoked`), чужая ссылка + чужой owner-id → 404. Не закоммичено.
 
 - **deepseek-v4.1-flash · BelySlon в шард `bs0001`** — 04.12 19:42 → 05.12 09:05 МСК, ветка
   `feature/peers` (общее дерево, ffcore) + `env`. Файлы: `src/bin/api/{config.rs,entitlements.rs,

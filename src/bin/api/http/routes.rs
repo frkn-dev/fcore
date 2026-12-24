@@ -184,12 +184,21 @@ where
             .and(with_sync(self.sync.clone()))
             .and(with_peers_auto_pool.clone())
             .and(with_param_u64(peers_auto_prefix))
+            .and(with_param_string(params.base_url.clone()))
             .and_then(
                 |req: InstallTokenRequest,
                  sync: MemSync<N, C, S>,
                  auto_pool: Option<fcore::IpAddrMask>,
-                 auto_prefix: u64| async move {
-                    mint_install_token_handler(req, sync, auto_pool, auto_prefix as u8).await
+                 auto_prefix: u64,
+                 base_url: String| async move {
+                    mint_install_token_handler(
+                        req,
+                        sync,
+                        auto_pool,
+                        auto_prefix as u8,
+                        base_url,
+                    )
+                    .await
                 },
             );
 
@@ -1265,6 +1274,10 @@ where
                 .gateway_speed_label
                 .clone()
                 .unwrap_or_else(|| "1000".to_string()),
+            site: params.base_url.clone(),
+            support_email: params.support_email.clone(),
+            billing_email: params.billing_email.clone(),
+            telegram: params.telegram_url.clone(),
         };
         let with_labels = warp::any().map(move || gateway_labels.clone());
 
@@ -1309,14 +1322,17 @@ where
                 agw_key.clone(),
             ))
             .and(with_sync(self.sync.clone()))
+            .and(with_labels.clone())
             .and(with_param_bool(params.traffic_mode_enabled))
             .and_then(
                 |req: GatewayAccountInfoRequest,
                  ctx: Option<AesContext>,
                  sync: MemSync<N, C, S>,
+                 labels: GatewayLabels,
                  traffic_mode_enabled: bool| async move {
                     let response =
-                        gateway_account_info_handler(req, sync, traffic_mode_enabled).await?;
+                        gateway_account_info_handler(req, sync, traffic_mode_enabled, labels)
+                            .await?;
                     crypto::encrypt_gateway_reply(response, ctx).await
                 },
             );

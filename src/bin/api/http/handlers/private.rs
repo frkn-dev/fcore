@@ -956,6 +956,7 @@ pub async fn mint_install_token_handler<N, C, S>(
     memory: MemSync<N, C, S>,
     auto_pool: Option<IpAddrMask>,
     auto_prefix: u8,
+    base_url: String,
 ) -> Result<impl Reply, warp::Rejection>
 where
     N: NodeStorageOperations + Sync + Send + Clone + 'static,
@@ -1076,7 +1077,8 @@ where
                 node_version: node_version(),
                 expires_at: row.expires_at,
                 install_hint: format!(
-                    "curl -fsSL https://frkn.org/install | bash -s -- --token {}",
+                    "curl -fsSL {}/install | bash -s -- --token {}",
+                    base_url.trim_end_matches('/'),
                     row.token
                 ),
             }),

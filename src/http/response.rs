@@ -142,6 +142,19 @@ pub struct SubscriptionResponse {
     /// backends omit the field.
     #[serde(default)]
     pub gift_bytes: i64,
+    /// The access is a free trial: at least one live grant carries `trial` in
+    /// its `sources`. The cabinet needs it because a trial grant has no plan
+    /// (`plan` is NULL), so both plan rows read «не подключён» and nothing on
+    /// the page says the account is a trial. Older backends omit the field,
+    /// which reads as `false`.
+    #[serde(default)]
+    pub trial: bool,
+    /// Total volume the trial grants: the sum of its live grants' limits. A
+    /// trial runs on several shards with one gigabyte each, and what the
+    /// landing promised is the sum, not one shard's share. `None` for a
+    /// non-trial subscription and for an unmetered trial.
+    #[serde(default)]
+    pub trial_limit_bytes: Option<i64>,
 }
 
 fn default_plane() -> String {

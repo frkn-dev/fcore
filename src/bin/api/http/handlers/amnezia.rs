@@ -54,6 +54,12 @@ pub struct GatewayServicesResponse {
 pub struct GatewayLabels {
     pub price: String,
     pub speed: String,
+    /// Публичный сайт (`base_url`) — `store_endpoint` в карточке сервиса.
+    pub site: String,
+    /// Контакты `support_info`: раньше были зашиты в коде.
+    pub support_email: String,
+    pub billing_email: String,
+    pub telegram: String,
 }
 
 /// Name of the plan our product actually sells. We ship a single plan, so
@@ -1655,7 +1661,7 @@ where
         service_description: description,
         available_countries: countries,
         connections,
-        store_endpoint: "https://frkn.org".to_string(),
+        store_endpoint: labels.site.clone(),
         is_available: true,
         subscription: GatewaySubscriptionMeta { end_date },
     }];
@@ -1694,6 +1700,7 @@ pub async fn gateway_account_info_handler<N, C, S>(
     req: GatewayAccountInfoRequest,
     memory: MemSync<N, C, S>,
     traffic_mode_enabled: bool,
+    labels: GatewayLabels,
 ) -> Result<warp::reply::Response, warp::Rejection>
 where
     N: NodeStorageOperations + Sync + Send + Clone + 'static,
@@ -1802,11 +1809,11 @@ where
         subscription_description: "FRKN subscription".to_string(),
         issued_configs,
         support_info: GatewaySupportInfo {
-            email: "support@frkn.org".to_string(),
-            billing_email: "billing@frkn.org".to_string(),
-            website: "https://frkn.org".to_string(),
+            email: labels.support_email.clone(),
+            billing_email: labels.billing_email.clone(),
+            website: labels.site.clone(),
             website_name: "FRKN".to_string(),
-            telegram: "https://t.me/frkn_org".to_string(),
+            telegram: labels.telegram.clone(),
         },
     })
     .into_response())

@@ -255,6 +255,36 @@ pub fn live_metered_grant<'a>(
         .find(|grant| grant.traffic_limit.is_some() && grant_is_active(grant, 0, now))
 }
 
+/// What the access is, when it is a free trial: whether the subscription holds
+/// a live `trial` grant, and how much volume the trial granted in total.
+///
+/// Neither question is answerable from `plans` or `limit_bytes`: a trial grant
+/// carries **no plan** (`plan` is NULL), so both plan rows read «не подключён»,
+/// and the row-level limit is one shard's share while the landing promises the
+/// sum over the trial's shards. The cabinet says «Триал» and «0 из 2 ГБ» from
+/// this, instead of guessing from a short `expires_at`.
+pub fn trial_totals(grants: &[&AccessRow], now: DateTime<Utc>) -> (bool, Option<i64>) {
+    let mut trial = false;
+    let mut total: i64 = 0;
+    for grant in grants {
+        if !grant.sources.iter().any(|source| source == "trial") {
+            continue;
+        }
+        // An ended trial is no longer a trial: the cabinet has to fall back to
+        // «Истекла» + «продлите», which is the moment the customer converts. A
+        // row stays in `grants()` after its term ran out (only a revoke removes
+        // it), so the clock is what decides.
+        if grant.expires_at.is_some_and(|at| at <= now) {
+            continue;
+        }
+        trial = true;
+        if let Some(limit) = grant.traffic_limit {
+            total += limit;
+        }
+    }
+    (trial, (total > 0).then_some(total))
+}
+
 /// Per-plan view for the cabinet and the app.
 ///
 /// Both sold plans are always listed (`active: false` for the one not bought
@@ -657,5 +687,56 @@ mod tests {
         assert!(is_payment_marker(&marker));
         let sources = vec!["payment".to_string(), marker.clone()];
         assert_eq!(public_sources(&sources), vec!["payment".to_string()]);
+    }
+
+    /// A trial grants one gigabyte per shard and carries no plan, so the total
+    /// is the sum over its grants and nothing else may be counted into it.
+    #[test]
+    fn a_trial_is_recognised_by_its_source_and_summed_over_shards() {
+        let now = Utc::now();
+        let su = Env::Named("super-duper".to_string());
+        let mut trial = grant("", su, Some(now + chrono::Duration::hours(20)), Some(GIB));
+        trial.plan = None;
+        trial.sources = vec!["trial".to_string()];
+        let mut second = trial.clone();
+        second.id = Uuid::new_v4();
+        second.env = Env::Ru;
+
+        let paid = grant(LITE, Env::Wl, None, Some(10 * GIB));
+        let trial_rows = vec![trial.clone(), second, paid.clone()];
+        assert_eq!(
+            trial_totals(&trial_rows.iter().collect::<Vec<_>>(), now),
+            (true, Some(2 * GIB)),
+            "two trial shards add up, the paid pack stays out"
+        );
+
+        // A paid-only subscription is not a trial, and its cap is none of our
+        // business here.
+        let paid_only = vec![paid];
+        assert_eq!(
+            trial_totals(&paid_only.iter().collect::<Vec<_>>(), now),
+            (false, None)
+        );
+
+        // An unmetered trial says «trial» without inventing a volume.
+        let mut unmetered = trial.clone();
+        unmetered.traffic_limit = None;
+        let rows = vec![unmetered];
+        assert_eq!(
+            trial_totals(&rows.iter().collect::<Vec<_>>(), now),
+            (true, None)
+        );
+
+        // Once its term is over the trial stops calling itself a trial: the
+        // cabinet must show «Истекла» and the renewal, not a live-looking
+        // trial with a quota nobody serves.
+        let ended = vec![trial];
+        assert_eq!(
+            trial_totals(
+                &ended.iter().collect::<Vec<_>>(),
+                now + chrono::Duration::days(2)
+            ),
+            (false, None)
+        );
     }
 }

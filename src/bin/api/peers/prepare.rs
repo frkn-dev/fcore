@@ -21,6 +21,7 @@ use fcore::{Env, IpAddrMask};
 
 use crate::peers::store::PeersState;
 use crate::peers::{alloc, check_grant, Grant, Limits, PeerProto};
+use crate::postgres::peers::PeerRow;
 
 /// One peer card the batch works on: `<shard>:<pool>:<proto>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +43,13 @@ pub enum Decision {
         target: PoolTarget,
         peer: crate::postgres::peers::PeerRow,
     },
+    /// The same key is live in this pool under another subscription of the
+    /// same physical device: the handler hands that row over instead of
+    /// creating a second tunnel that the key cannot have.
+    HandOver {
+        target: PoolTarget,
+        peer: crate::postgres::peers::PeerRow,
+    },
     Create {
         target: PoolTarget,
         address: Ipv4Addr,
@@ -58,6 +66,10 @@ pub enum Decision {
 pub struct Batch<'a> {
     pub state: &'a PeersState,
     pub subscription_id: Uuid,
+    /// `device_uid` of the requesting device: the identity that decides
+    /// whether a tunnel held by another subscription can be handed over (same
+    /// physical machine) or is a genuine key collision (another machine).
+    pub device_uid: Uuid,
     /// X25519 key of the physical device (`devices.public_key`): the per-pool
     /// cap is counted by it, exactly like the single-create path.
     pub device_key: &'a str,
@@ -140,6 +152,23 @@ pub fn plan(
         {
             if existing.subscription_id == batch.subscription_id {
                 out.push(Decision::Existing {
+                    target: target.clone(),
+                    peer: existing.clone(),
+                });
+            } else if hand_over_allowed(batch, existing, target.proto) {
+                // The same physical device on another subscription: the tunnel
+                // is already the right one for this key and pool, it only
+                // changes owner. The device keeps the same number of tunnels
+                // per pool, so only the subscription's own cap can refuse it.
+                if let Err(refusal) = batch.limits.check_subscription(base_sub + added_sub) {
+                    out.push(Decision::Skip {
+                        card_id: target.card_id.clone(),
+                        reason: refusal.code(),
+                    });
+                    continue;
+                }
+                added_sub += 1;
+                out.push(Decision::HandOver {
                     target: target.clone(),
                     peer: existing.clone(),
                 });
@@ -232,6 +261,23 @@ pub fn plan(
     out
 }
 
+/// Whether a tunnel held by another subscription belongs to the same physical
+/// device and may simply change owner.
+///
+/// The identity is `device_uid`, not the key alone: a router keeps several keys
+/// under one device, and two machines never share a uid. A recipient's tunnel
+/// carries its share link and stays where it is, and another protocol in the
+/// same pool is a different tunnel.
+fn hand_over_allowed(batch: &Batch<'_>, peer: &PeerRow, proto: PeerProto) -> bool {
+    peer.share_token.is_none()
+        && peer.proto == proto.tag()
+        && batch
+            .state
+            .devices
+            .get(&peer.device_id)
+            .is_some_and(|row| row.device_uid == batch.device_uid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +309,14 @@ mod tests {
             created_at: Utc::now(),
             rotated_at: None,
         }
+    }
+
+    /// Device row with a fixed `device_uid`: the identity a second
+    /// subscription of the same machine carries.
+    fn device_row_uid(sub: Uuid, id: Uuid, uid: Uuid) -> DeviceRow {
+        let mut row = device_row(sub, id);
+        row.device_uid = uid;
+        row
     }
 
     fn state_with(dev: DeviceRow, peers: Vec<PeerRow>) -> PeersState {
@@ -368,6 +422,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -435,6 +490,7 @@ mod tests {
             &Batch {
                 state: &state,
                 subscription_id: sub,
+                device_uid: Uuid::nil(),
                 device_key: KEY,
                 peer_key: KEY,
                 limits: limits_here,
@@ -453,6 +509,7 @@ mod tests {
             &Batch {
                 state: &state,
                 subscription_id: sub,
+                device_uid: Uuid::nil(),
                 device_key: KEY,
                 peer_key: KEY,
                 limits: limits_here,
@@ -515,6 +572,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -559,6 +617,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -600,6 +659,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -647,6 +707,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -684,6 +745,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -736,6 +798,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(0, 0),
@@ -785,6 +848,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(0, 0),
@@ -826,6 +890,7 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
+            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(0, 0),
@@ -850,5 +915,88 @@ mod tests {
                 other
             ),
         }
+    }
+
+    /// One key holds one tunnel per pool, so a second subscription of the same
+    /// machine cannot create one: the plan hands the existing row over, and
+    /// nothing new is allocated.
+    #[test]
+    fn another_subscription_of_the_same_device_hands_the_tunnel_over() {
+        let uid = Uuid::from_u128(7);
+        let old_sub = Uuid::new_v4();
+        let sub = Uuid::new_v4();
+        let old_dev = Uuid::new_v4();
+        let dev = Uuid::new_v4();
+        let mut state = state_with(device_row_uid(sub, dev, uid), Vec::new());
+        state.devices.insert(device_row_uid(old_sub, old_dev, uid));
+        state
+            .peers
+            .insert(peer_row(old_sub, old_dev, "eu", "10.88.0.5/32"));
+
+        let quota = HashSet::new();
+        let env_errors = HashMap::new();
+        let blocks = blocks();
+        let batch = Batch {
+            state: &state,
+            subscription_id: sub,
+            device_uid: uid,
+            device_key: KEY,
+            peer_key: KEY,
+            limits: limits(3, 0),
+            now: Utc::now(),
+            quota_spent: &quota,
+            blocks: &blocks,
+            env_errors: &env_errors,
+        };
+
+        let decisions = plan(&batch, &[grant(vec![Tag::AmneziaPeer])], &[target("eu")], &[]);
+        match &decisions[0] {
+            Decision::HandOver { target, peer } => {
+                assert_eq!(target.pool, "eu");
+                assert_eq!(peer.subscription_id, old_sub);
+                assert_eq!(peer.address, "10.88.0.5/32");
+            }
+            other => panic!("expected a hand-over, got {other:?}"),
+        }
+    }
+
+    /// A different machine holding the same key is a real collision: the pool
+    /// keeps answering `key_taken`, so the client is told the truth.
+    #[test]
+    fn another_device_keeps_the_key_taken_refusal() {
+        let uid = Uuid::from_u128(7);
+        let old_sub = Uuid::new_v4();
+        let sub = Uuid::new_v4();
+        let old_dev = Uuid::new_v4();
+        let dev = Uuid::new_v4();
+        let mut state = state_with(device_row_uid(sub, dev, uid), Vec::new());
+        state
+            .devices
+            .insert(device_row_uid(old_sub, old_dev, Uuid::from_u128(9)));
+        state
+            .peers
+            .insert(peer_row(old_sub, old_dev, "eu", "10.88.0.5/32"));
+
+        let quota = HashSet::new();
+        let env_errors = HashMap::new();
+        let blocks = blocks();
+        let batch = Batch {
+            state: &state,
+            subscription_id: sub,
+            device_uid: uid,
+            device_key: KEY,
+            peer_key: KEY,
+            limits: limits(3, 0),
+            now: Utc::now(),
+            quota_spent: &quota,
+            blocks: &blocks,
+            env_errors: &env_errors,
+        };
+
+        let decisions = plan(&batch, &[grant(vec![Tag::AmneziaPeer])], &[target("eu")], &[]);
+        assert!(matches!(
+            &decisions[0],
+            Decision::Skip { reason, .. } if *reason == "key_taken"
+        ));
     }
 }
