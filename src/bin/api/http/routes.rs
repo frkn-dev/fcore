@@ -523,28 +523,6 @@ where
             .and(warp::header::optional::<String>("authorization"))
             .and_then(admin_api_access_metrics_handler);
 
-        let admin_api_subscription_connections_route = warp::get()
-            .and(warp::path!(
-                "admin" / "api" / "subscriptions" / Uuid / "connections"
-            ))
-            .and(warp::path::end())
-            .and(with_sync(self.sync.clone()))
-            .and(with_param_bool(admin_enabled))
-            .and(with_param_string(admin_token.clone()))
-            .and(warp::header::optional::<String>("authorization"))
-            .and(with_metrics(self.metrics.clone()))
-            .and_then(admin_api_subscription_connections_handler);
-
-        let admin_api_connections_route = warp::get()
-            .and(warp::path!("admin" / "api" / "connections"))
-            .and(warp::path::end())
-            .and(with_sync(self.sync.clone()))
-            .and(with_param_bool(admin_enabled))
-            .and(with_param_string(admin_token.clone()))
-            .and(warp::header::optional::<String>("authorization"))
-            .and(with_metrics(self.metrics.clone()))
-            .and_then(admin_api_connections_handler);
-
         let admin_api_node_metrics_route = warp::get()
             .and(warp::path!("admin" / "api" / "nodes" / Uuid / "metrics"))
             .and(warp::path::end())
@@ -706,15 +684,6 @@ where
             .and(warp::header::optional::<String>("authorization"))
             .and_then(admin_api_delete_subscription_handler);
 
-        let admin_api_delete_connection_route = warp::delete()
-            .and(warp::path!("admin" / "api" / "connections" / Uuid))
-            .and(warp::path::end())
-            .and(with_sync(self.sync.clone()))
-            .and(with_param_bool(admin_enabled))
-            .and(with_param_string(admin_token.clone()))
-            .and(warp::header::optional::<String>("authorization"))
-            .and_then(admin_api_delete_connection_handler);
-
         let score_cfg = self.settings.score.clone();
         let admin_score_route = warp::get()
             .and(warp::path!("v1" / "admin" / "nodes" / "score"))
@@ -780,8 +749,6 @@ where
             .or(admin_api_subscriptions_route)
             .or(admin_api_subscriptions_count_route)
             .or(admin_api_access_metrics_route)
-            .or(admin_api_subscription_connections_route)
-            .or(admin_api_connections_route)
             .or(admin_api_assign_premium_route)
             .or(admin_api_create_subscription_route)
             .or(admin_api_extend_subscription_route)
@@ -793,8 +760,7 @@ where
             .or(admin_api_alert_chat_put)
             .or(admin_api_alert_chat_get)
             .or(admin_api_alert_chat_delete)
-            .or(admin_api_delete_subscription_route)
-            .or(admin_api_delete_connection_route);
+            .or(admin_api_delete_subscription_route);
 
         // Premium routes
         let premium_state_route = warp::get()
@@ -835,64 +801,13 @@ where
             .and(with_sync(self.sync.clone()))
             .and_then(premium_update_child_handler);
 
-        let premium_child_connections_route = warp::get()
-            .and(warp::path("premium"))
-            .and(warp::path("child"))
-            .and(with_premium_auth(self.sync.clone()))
-            .and(warp::path::param::<Uuid>())
-            .and(warp::path("connections"))
-            .and(warp::path::end())
-            .and(with_sync(self.sync.clone()))
-            .and(with_metrics(self.metrics.clone()))
-            .and_then(premium_child_connections_handler);
-
-        let premium_create_connection_route = warp::post()
-            .and(warp::path("premium"))
-            .and(warp::path("child"))
-            .and(with_premium_auth(self.sync.clone()))
-            .and(warp::path::param::<Uuid>())
-            .and(warp::path("connections"))
-            .and(warp::path::end())
-            .and(warp::body::json())
-            .and(with_sync(self.sync.clone()))
-            .and(with_param_ipaddrmask(params.wireguard_network.clone()))
-            .and(with_param_ipaddrmask(
-                params.amnezia_wireguard_network.clone(),
-            ))
-            .and(warp::any().map({
-                let net = params.amnezia_wireguard_mobile_network.clone();
-                move || net.clone()
-            }))
-            .and_then(premium_create_connection_handler);
-
-        let premium_delete_connection_route = warp::delete()
-            .and(warp::path("premium"))
-            .and(warp::path("connections"))
-            .and(with_premium_auth(self.sync.clone()))
-            .and(warp::path::param::<Uuid>())
-            .and(warp::path::end())
-            .and(with_sync(self.sync.clone()))
-            .and_then(premium_delete_connection_handler);
-
-        let premium_child_traffic_route = warp::get()
-            .and(warp::path("premium"))
-            .and(warp::path("child"))
-            .and(with_premium_auth(self.sync.clone()))
-            .and(warp::path::param::<Uuid>())
-            .and(warp::path("traffic"))
-            .and(warp::path::end())
-            .and(with_sync(self.sync.clone()))
-            .and(with_metrics(self.metrics.clone()))
-            .and_then(premium_child_traffic_handler);
-
+        // Premium v1 connection routes (`/premium/child/:id/connections*`) are
+        // gone with the v1 plane: a premium share is a peer card now, and
+        // `POST /v1/peers` is the only way to mint one.
         let premium_routes = premium_state_route
             .or(premium_child_list_route)
             .or(premium_create_child_route)
-            .or(premium_update_child_route)
-            .or(premium_child_connections_route)
-            .or(premium_create_connection_route)
-            .or(premium_delete_connection_route)
-            .or(premium_child_traffic_route);
+            .or(premium_update_child_route);
 
         let post_subscription_route = warp::post()
             .and(warp::path("subscription"))
