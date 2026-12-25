@@ -251,15 +251,12 @@ where
             }
         }
     };
-    // The peer plane is for products a shard actually serves. A single-env
-    // product (`gaming`, `bs-prem`) has no shard row, so the peers flow would
-    // quarantine it with 503 while we still sell it; those keep the legacy flow
-    // until their own shard exists.
-    let flow = if flow == ActivationFlow::Peers && !key.product.includes_standard() {
-        ActivationFlow::Legacy
-    } else {
-        flow
-    };
+    // No silent downgrade to the legacy flow any more. It used to catch a
+    // single-env product (`gaming`, `bs-prem`) whose shard does not exist yet
+    // and hand the payer a catalogue subscription with no nodes behind it — the
+    // exact shape of "activated, but every server fails". A product a shard
+    // does not serve now falls into the empty-shard check below and answers
+    // 503 with `no_live_shard`, which does not spend the key.
     let catalog_map = match resolver.resolve(key_plan_kind, key.product) {
         Ok(map) => map,
         Err(err) => {
