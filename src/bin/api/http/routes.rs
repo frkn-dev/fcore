@@ -993,37 +993,6 @@ where
             .and(warp::any().map(move || watchcat_throttle.clone()))
             .and_then(crate::http::handlers::watchcat::watchcat_event_handler);
 
-        let post_connections_sync_route = warp::path("connections")
-            .and(warp::path("sync"))
-            .and(warp::post())
-            .and(connections_sync_auth.clone())
-            .and(warp::body::json())
-            .and(with_sync(self.sync.clone()))
-            .and_then(get_connections_handler);
-
-        // POST /connections/count — how many connections of a tag a node would
-        // receive. fnode asks at startup to decide whether its snapshot is
-        // still valid; the answer must come from the same predicate as /sync.
-        let connections_count_limiter =
-            Arc::new(crate::http::handlers::report::SubRateLimiter::new(
-                1,
-                std::time::Duration::from_secs(10),
-            ));
-        let with_connections_count_limiter = {
-            let limiter = connections_count_limiter.clone();
-            warp::any().map(move || limiter.clone())
-        };
-        let post_connections_count_route = warp::path("connections")
-            .and(warp::path("count"))
-            .and(warp::post())
-            .and(warp::path::end())
-            .and(connections_sync_auth.clone())
-            .and(warp::body::json::<
-                crate::http::handlers::connection::ConnCountRequest,
-            >())
-            .and(with_sync(self.sync.clone()))
-            .and(with_connections_count_limiter)
-            .and_then(crate::http::handlers::connection::connections_count_handler);
 
         // Share token management (service token auth — the site's mrkting
         // proxy calls these; the app uses the AGW /v1/share* routes).
@@ -2513,8 +2482,6 @@ where
             .or(get_clusters_route)
             .or(get_cluster_nodes_route)
             // Connection
-            .or(post_connections_sync_route)
-            .or(post_connections_count_route)
             .or(post_snapshot_drift_route)
             .or(post_watchcat_event_route)
             .or(get_mtproto_connections_info_route)
