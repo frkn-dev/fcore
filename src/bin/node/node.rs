@@ -472,20 +472,23 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
                 // served a subset of the peers until somebody intervened.
                 let mut accepted = true;
                 if settings.snapshot.validate_on_start {
-                    // Only tags the api actually tracks belong in the check:
-                    // Hysteria2 authenticates through an external provider and
-                    // Mtproto has no auth provider at all, so neither is in the
-                    // api's connection set. Counting them here made the api
-                    // report 0 against a snapshot holding every h2 client and
-                    // rejected a perfectly good snapshot on every start.
-                    let tags: Vec<Tag> = node
-                        .node
-                        .inbounds
-                        .keys()
-                        .filter(|k| !matches!(k, Tag::Hysteria2))
-                        .filter(|k| !matches!(k, Tag::Mtproto))
-                        .copied()
-                        .collect();
+                    // Only tags the api can still hold belong in the check:
+                    // peers travel on their own topics, hysteria2 and
+                    // `vless_xhttp_cdn` are cards built from this node's
+                    // payload, mtproto is retired. Counting them here made the
+                    // api report 0 against a snapshot holding every h2 client
+                    // and rejected a perfectly good snapshot on every start.
+                    //
+                    // A v2 node has *only* such tags, so the list comes out
+                    // empty and there is nothing to validate against — that is
+                    // the normal state now, not an error.
+                    let tags: Vec<Tag> = connection_sync_tags(node.node.inbounds.keys());
+                    if tags.is_empty() {
+                        debug!(
+                            "snapshot check skipped: node serves no v1 connection tag (peers \
+                             plane only)"
+                        );
+                    }
                     match node
                         .connection_counts(
                             settings.api.endpoint.clone(),
@@ -643,14 +646,13 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
                     .keys()
                     .map(|tag| (format!("{tag:?}"), *tag))
                     .collect();
-                let tags: Vec<Tag> = by_name
-                    .values()
-                    .copied()
-                    // Hysteria2 and Mtproto are not in the api's connection set
-                    // (external auth provider / no auth provider), so asking it
-                    // for their counts always returns 0 and reads as drift.
-                    .filter(|t| !matches!(t, Tag::Hysteria2 | Tag::Mtproto))
-                    .collect();
+                let tags: Vec<Tag> = connection_sync_tags(node.node.inbounds.keys());
+                if tags.is_empty() {
+                    // Peers-only node: the api holds no connection of any tag
+                    // this node serves, so there is nothing to compare and no
+                    // reason to ask.
+                    continue;
+                }
                 let api_counts = match node
                     .connection_counts(endpoint.clone(), token.clone(), node.node.env.clone(), tags)
                     .await
@@ -818,15 +820,17 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
                                     std::process::exit(1);
                                 }
                             }
-                            let tags: Vec<_> = node
-                                .node
-                                .inbounds
-                                .keys()
-                                .filter(|k| !matches!(k, Tag::Hysteria2)) // Hysteria2 uses external auth provider
-                                .filter(|k| !matches!(k, Tag::Mtproto)) // Mtproto doesn't support auth provider
-                                .collect();
+                            // Only tags the api can still hold: a v2 node serves
+                            // peers and the slony card, so this is empty and no
+                            // `/connections/sync` request is made at all.
+                            let tags: Vec<Tag> = connection_sync_tags(node.node.inbounds.keys());
+                            if tags.is_empty() {
+                                debug!(
+                                    "no v1 connection sync: node serves no legacy connection tag"
+                                );
+                            }
 
-                            for tag in tags {
+                            for tag in &tags {
                                 // The first sync of this process is always a
                                 // full one: the tracker releases prune only
                                 // after the api's promised count arrives.
@@ -1033,6 +1037,36 @@ fn divergence_ratio(local: u64, api: u64) -> f64 {
     (local.abs_diff(api) as f64) / (api as f64)
 }
 
+/// Tags whose connections the api can still hold — what `/connections/sync`,
+/// `/connections/count` and the snapshot drift check may ask about.
+///
+/// The v1 connection plane is closed: nothing mints connections any more, so
+/// these two endpoints only ever drain what is left. A node that serves no
+/// legacy inbound — a v2 node announcing `amnezia_peer` and at most the slony
+/// card — has nothing to ask for, and asking anyway is what kept
+/// `/connections/count` at thousands of requests a day for empty answers.
+///
+/// Excluded, each for its own reason: peer tags (peers travel on their own
+/// topics and carry their own addresses), `hysteria2` (authenticates through
+/// the external provider, so it is not in the api's connection set),
+/// `mtproto` (retired) and `vless_xhttp_cdn` (a `client_config` card built
+/// from the node payload, never a connection).
+pub(crate) fn connection_sync_tags<'a, I>(tags: I) -> Vec<Tag>
+where
+    I: IntoIterator<Item = &'a Tag>,
+{
+    let mut out: Vec<Tag> = tags
+        .into_iter()
+        .copied()
+        .filter(|tag| !tag.is_peer())
+        .filter(|tag| !matches!(tag, Tag::Hysteria2 | Tag::Mtproto | Tag::VlessXhttpCdn))
+        .collect();
+    // Deterministic: the same node must ask the same question in the same order.
+    out.sort_by_key(|tag| tag.to_string());
+    out.dedup();
+    out
+}
+
 /// Connection-family topics for the inbounds a node actually serves.
 ///
 /// One family = one handler a node can hold, so the subscription follows the
@@ -1106,5 +1140,41 @@ mod family_topic_tests {
             &env(),
         );
         assert!(topics.is_empty(), "got {topics:?}");
+    }
+}
+
+#[cfg(test)]
+mod connection_sync_tag_tests {
+    use super::*;
+
+    #[test]
+    fn a_peers_and_card_only_node_asks_for_nothing() {
+        // at01/kz01 today: `[awg_peers]` plus the slony card. Both are v2
+        // planes — peers travel on their own topics, the card is built from the
+        // node payload — so `/connections/sync` and `/connections/count` have
+        // nothing to answer for this node.
+        let tags = connection_sync_tags([&Tag::AmneziaPeer, &Tag::VlessXhttpCdn]);
+        assert!(tags.is_empty(), "got {tags:?}");
+    }
+
+    #[test]
+    fn a_legacy_node_keeps_its_own_tags() {
+        // A self-hosted box still runs `[awg]` and `[awg_mobile]`: its v1
+        // connections exist and must keep syncing, peers or not.
+        let tags = connection_sync_tags([
+            &Tag::AmneziaPeer,
+            &Tag::AmneziaWg,
+            &Tag::AmneziaWgMobile,
+            &Tag::VlessXhttpCdn,
+            &Tag::Hysteria2,
+            &Tag::Mtproto,
+        ]);
+        assert_eq!(tags, vec![Tag::AmneziaWg, Tag::AmneziaWgMobile]);
+    }
+
+    #[test]
+    fn hysteria2_and_mtproto_never_appear() {
+        let tags = connection_sync_tags([&Tag::Hysteria2, &Tag::Mtproto]);
+        assert!(tags.is_empty(), "got {tags:?}");
     }
 }

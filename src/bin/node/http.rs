@@ -216,6 +216,13 @@ where
         env: fcore::Env,
         protos: Vec<Tag>,
     ) -> Result<std::collections::BTreeMap<String, u64>> {
+        // Nothing to ask about: the node serves no tag the api can hold a
+        // connection for (a peers-only v2 node). The api answers an empty list
+        // with 400, and the call itself is the traffic we are removing.
+        if protos.is_empty() {
+            tracing::debug!("connection counts: no v1 connection tag, skipping the request");
+            return Ok(std::collections::BTreeMap::new());
+        }
         let token = load_runtime_token(&token);
         let mut url = Url::parse(&endpoint)?;
         url.path_segments_mut()
