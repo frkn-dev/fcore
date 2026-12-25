@@ -255,10 +255,12 @@ pub async fn put_subscription_handler<N, C, S>(
     req: SubReq,
     trace_id_header: Option<String>,
     memory: MemSync<N, C, S>,
-    wg_network: fcore::IpAddrMask,
-    awg_network: fcore::IpAddrMask,
-    awg_mobile_network: Option<fcore::IpAddrMask>,
-    resolver: crate::entitlements::ConnResolver,
+    // A renewal no longer builds v1 configs (see the note inside), so the v1
+    // networks and the entitlement resolver are not read here any more.
+    _wg_network: fcore::IpAddrMask,
+    _awg_network: fcore::IpAddrMask,
+    _awg_mobile_network: Option<fcore::IpAddrMask>,
+    _resolver: crate::entitlements::ConnResolver,
 ) -> Result<impl warp::Reply, warp::Rejection>
 where
     N: NodeStorageOperations + Sync + Send + Clone + 'static,
@@ -287,35 +289,11 @@ where
         .await
     {
         Ok(Status::Updated(id)) => {
-            // Renewal (incl. reactivation of an expired sub): make sure the
-            // subscription has connections for all protocols it is entitled
-            // to. Existing ones are kept, only missing are created. The set
-            // depends on the subscription's own plan/product, so a product
-            // never silently gains or loses envs on renewal.
-            let sub_conns = match memory.db.sub().find(&sub_id).await {
-                Ok(Some(sub)) => match resolver.resolve(sub.plan_kind, sub.product) {
-                    Ok(map) => map,
-                    Err(err) => {
-                        tracing::error!("Cannot resolve conns for sub {}: {}", sub_id, err);
-                        None
-                    }
-                },
-                Ok(None) => None,
-                Err(err) => {
-                    tracing::error!("Failed to load sub {} for conns: {}", sub_id, err);
-                    None
-                }
-            };
-
-            super::connection::ensure_enabled_connections(
-                sub_id,
-                &sub_conns,
-                &memory,
-                &wg_network,
-                &awg_network,
-                &awg_mobile_network,
-            )
-            .await;
+            // No v1 connections are minted on a renewal either. Access lives in
+            // the grants below and in the peers of the subscription's devices:
+            // `ensure_enabled_connections` used to add one v1 config per
+            // (env, tag) the plan entitled, which after the v1 plane closed
+            // only produced configs of servers nobody answers.
 
             // payment-gw extends a renewal through this handler (PUT /subscription),
             // not through key activation: a shard grant carries its own `expires_at`,

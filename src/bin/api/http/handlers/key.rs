@@ -15,7 +15,6 @@ use super::super::{
     param::KeyQueryParams,
     request::{ActivateKeyReq, KeyReq},
 };
-use super::connection::ensure_enabled_connections;
 
 /// Serializes a key for API responses, adding the traffic_gib view of
 /// traffic_bytes (null for standard keys) next to the raw key fields.
@@ -189,9 +188,12 @@ pub async fn post_activate_key_handler<N, C, S>(
     req: ActivateKeyReq,
     trace_id_header: Option<String>,
     memory: MemSync<N, C, S>,
-    wg_network: fcore::IpAddrMask,
-    awg_network: fcore::IpAddrMask,
-    awg_mobile_network: Option<fcore::IpAddrMask>,
+    // The v1 networks are no longer read here: nothing in this handler builds
+    // a v1 config any more (see the note further down), and `POST /v1/peers`
+    // is what allocates addresses now.
+    _wg_network: fcore::IpAddrMask,
+    _awg_network: fcore::IpAddrMask,
+    _awg_mobile_network: Option<fcore::IpAddrMask>,
     resolver: crate::entitlements::ConnResolver,
     mrkting: Option<crate::config::MrktingConfig>,
     flow: ActivationFlow,
@@ -692,60 +694,18 @@ where
                 }
             }
 
-            // Grants win over the catalogue for this subscription: once the
-            // payer's rights are stored, the product catalogue stops deciding
-            // what to create. A subscription without grants keeps the old
-            // behaviour unchanged.
+            // No v1 connections are minted any more.
             //
-            // A shard grant therefore ends the v1 plane for this subscription:
-            // `create_connection_inner` refuses a connection the grant does not
-            // cover, and `ensure_enabled_connections` skips an (env, proto) pair
-            // no serving node announces — so a peer shard mints no v1 config
-            // instead of seven the park cannot answer.
-            let conns_map =
-                match crate::access::conns_map_for(&memory.db, sub_id, catalog_map.clone()).await {
-                    Ok((map, _source)) => map,
-                    Err(e) => {
-                        error!(
-                            "Cannot read grants for {}: {} — using the catalogue",
-                            sub_id, e
-                        );
-                        catalog_map
-                    }
-                };
-
+            // The v1 plane is closed: a subscription's access lives in
+            // `subscription_access` grants and the peers of its devices, and
+            // `POST /v1/peers` builds every config from the card the app
+            // picked. `ensure_enabled_connections` used to bake one v1 config
+            // per (env, tag) here; for a peer shard it found no serving node
+            // and minted nothing, and for a legacy product it minted configs
+            // of servers that are gone — the app then listed them and every
+            // connect attempt died. An activation now ends with rights and
+            // grants only.
             let _ = memory.db.peers().resolve_activation_failure(key.id).await;
-
-            match key.kind {
-                // Lite subs get connections from lite_enabled_conns; the
-                // fallback to the full enabled_conns is inside the resolver.
-                KeyKind::Lite => {
-                    ensure_enabled_connections(
-                        sub_id,
-                        &conns_map,
-                        &memory,
-                        &wg_network,
-                        &awg_network,
-                        &awg_mobile_network,
-                    )
-                    .await;
-                }
-                // Top up connections for every entitled (env, tag): existing
-                // ones are kept, only missing protocols are created. For a
-                // new product these are its six-product entitlements, for a
-                // legacy key the historical enabled_conns.
-                KeyKind::Standard => {
-                    ensure_enabled_connections(
-                        sub_id,
-                        &conns_map,
-                        &memory,
-                        &wg_network,
-                        &awg_network,
-                        &awg_mobile_network,
-                    )
-                    .await;
-                }
-            }
 
             if let Some(mrkting) = &mrkting {
                 let client = reqwest::Client::new();

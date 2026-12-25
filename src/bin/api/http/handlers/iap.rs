@@ -20,7 +20,6 @@ use super::super::super::{
     sync::{tasks::SyncOp, MemSync},
 };
 use super::amnezia::{build_gateway_config_response, GatewayConfigParams};
-use super::connection::ensure_enabled_connections;
 
 // ============================================================================
 // DTOs
@@ -283,10 +282,12 @@ pub async fn gateway_subscriptions_handler<N, C, S>(
     req: GatewaySubscriptionsRequest,
     memory: MemSync<N, C, S>,
     iap: Option<Arc<AppleIapClient>>,
-    wg_network: fcore::IpAddrMask,
-    awg_network: fcore::IpAddrMask,
-    awg_mobile_network: Option<fcore::IpAddrMask>,
-    enabled_conns: Option<HashMap<Env, Vec<Tag>>>,
+    // The v1 networks and the v1 entitlement map are no longer read: an IAP
+    // binding extends the grant and nothing else (see step 6 below).
+    _wg_network: fcore::IpAddrMask,
+    _awg_network: fcore::IpAddrMask,
+    _awg_mobile_network: Option<fcore::IpAddrMask>,
+    _enabled_conns: Option<HashMap<Env, Vec<Tag>>>,
     mrkting: Option<MrktingConfig>,
 ) -> Result<warp::reply::Response, warp::Rejection>
 where
@@ -416,17 +417,10 @@ where
         return Ok(resp);
     }
 
-    // 6. Top up connections for every enabled (env, tag): covers freshly
-    // created subscriptions and renewals of old ones missing newer protocols.
-    ensure_enabled_connections(
-        sub_id,
-        &enabled_conns,
-        &memory,
-        &wg_network,
-        &awg_network,
-        &awg_mobile_network,
-    )
-    .await;
+    // 6. No v1 connections are minted: the payer's access is the grant this
+    // binding extends plus the peers their devices create from the cards.
+    // `ensure_enabled_connections` used to top up one v1 config per (env, tag)
+    // here, which produced configs of servers that no longer exist.
 
     // 7. Report to mrkting (fire-and-forget).
     if let Some(mrkting) = mrkting {
