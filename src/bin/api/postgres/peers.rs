@@ -368,7 +368,8 @@ impl PgPeers {
 
         let network_rows = client
             .query(
-                "SELECT env, pool, subnet::text AS subnet FROM env_networks ORDER BY env, pool, subnet",
+                "SELECT env, pool, COALESCE(proto, '') AS proto, subnet::text AS subnet \
+                 FROM env_networks ORDER BY env, pool, proto, subnet",
                 &[],
             )
             .await?;
@@ -422,7 +423,7 @@ impl PgPeers {
                 // env-wide one, so an address names its pool.
                 Some(pool) if !pool.is_empty() => state
                     .pool_networks
-                    .entry((env, pool))
+                    .entry((env, pool, row.get::<_, String>("proto")))
                     .or_default()
                     .push(subnet),
                 _ => state.env_networks.entry(env).or_default().push(subnet),

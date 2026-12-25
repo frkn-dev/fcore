@@ -410,9 +410,13 @@ pub struct PeersState {
     pub access: AccessStore,
     /// env → subnet blocks, as stored in `env_networks` ("10.88.0.0/24").
     pub env_networks: HashMap<Env, Vec<String>>,
-    /// env + pool → subnet blocks (`env_networks.pool` not null). Allocation
-    /// prefers these over the env-wide block: an address then names its pool.
-    pub pool_networks: HashMap<(Env, String), Vec<String>>,
+    /// env + pool + protocol → subnet blocks (`env_networks.pool` not null).
+    /// Allocation prefers these over the env-wide block: an address then names
+    /// its pool. The protocol is part of the key because one pool can serve two
+    /// AmneziaWG generations, and each generation has its own interface and its
+    /// own subnet — a 3.1 peer must not receive an address from the 2.0 range.
+    /// An empty protocol is the pool-wide block written before 3.1 existed.
+    pub pool_networks: HashMap<(Env, String, String), Vec<String>>,
     /// env → what the api declared about this shard.
     pub env_capacity: HashMap<Env, ShardCapacity>,
     /// Per-subscription overrides of `subscription_limits`:
@@ -459,7 +463,7 @@ impl PeersState {
             .filter_map(|block| block.parse().ok())
             .collect();
         let mut pool_masks: Vec<fcore::IpAddrMask> = Vec::new();
-        for ((block_env, _pool), blocks) in &self.pool_networks {
+        for ((block_env, _pool, _proto), blocks) in &self.pool_networks {
             if block_env == env {
                 pool_masks.extend(blocks.iter().filter_map(|block| block.parse().ok()));
             }
@@ -477,9 +481,22 @@ impl PeersState {
     /// blocks stay in play (every shard that has not been split yet). Addresses
     /// already issued from the env block remain valid — this only decides where
     /// NEW addresses come from.
-    pub fn block_masks_for(&self, env: &Env, pool: Option<&str>) -> Vec<fcore::IpAddrMask> {
+    pub fn block_masks_for(
+        &self,
+        env: &Env,
+        pool: Option<&str>,
+        proto: Option<&str>,
+    ) -> Vec<fcore::IpAddrMask> {
         if let Some(pool) = pool {
-            if let Some(blocks) = self.pool_networks.get(&(env.clone(), pool.to_string())) {
+            // A block declared for this very protocol wins; the pool-wide block
+            // (empty proto) is the fallback for pools that serve one generation.
+            let exact = proto.map(|p| (env.clone(), pool.to_string(), p.to_string()));
+            let shared = (env.clone(), pool.to_string(), String::new());
+            let blocks = exact
+                .as_ref()
+                .and_then(|key| self.pool_networks.get(key))
+                .or_else(|| self.pool_networks.get(&shared));
+            if let Some(blocks) = blocks {
                 if !blocks.is_empty() {
                     return blocks
                         .iter()
@@ -702,18 +719,18 @@ mod tests {
         // without one keeps the env-wide block, so nothing breaks on a shard
         // that has not been split yet.
         state.pool_networks.insert(
-            (Env::Ru, "us".to_string()),
+            (Env::Ru, "us".to_string(), String::new()),
             vec!["10.92.0.0/16".to_string()],
         );
-        let pool = state.block_masks_for(&Env::Ru, Some("us"));
+        let pool = state.block_masks_for(&Env::Ru, Some("us"), None);
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].to_string(), "10.92.0.0/16");
-        let fallback = state.block_masks_for(&Env::Ru, Some("eu"));
+        let fallback = state.block_masks_for(&Env::Ru, Some("eu"), None);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].to_string(), "10.88.0.0/24");
         // No pool named: the shard-wide row only (a pool-less caller must not
         // pick up another pool's block).
-        let envwide = state.block_masks_for(&Env::Ru, None);
+        let envwide = state.block_masks_for(&Env::Ru, None, None);
         assert_eq!(envwide.len(), 1);
         assert_eq!(envwide[0].to_string(), "10.88.0.0/24");
 

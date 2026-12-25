@@ -204,7 +204,11 @@ pub fn plan(
         // The pool's own /20, not the whole shard: a shared list let the first
         // free address come from a NEIGHBOUR pool's range (an eu peer landed on
         // 10.88.16.2, which is ru's block), and HashMap order made it random.
-        let pool_blocks = batch.state.block_masks_for(env, Some(target.pool.as_str()));
+        let pool_blocks = batch.state.block_masks_for(
+            env,
+            Some(target.pool.as_str()),
+            Some(target.proto.as_str()),
+        );
         let env_blocks: &[IpAddrMask] = batch.blocks.get(env).map(Vec::as_slice).unwrap_or(&[]);
         let blocks: &[IpAddrMask] = if pool_blocks.is_empty() {
             env_blocks
@@ -787,10 +791,10 @@ mod tests {
         // The prod shape: each pool has its own block (`env_networks.pool`).
         state
             .pool_networks
-            .insert((env(), "eu".to_string()), vec!["10.88.0.0/24".to_string()]);
+            .insert((env(), "eu".to_string(), String::new()), vec!["10.88.0.0/24".to_string()]);
         state
             .pool_networks
-            .insert((env(), "ru".to_string()), vec!["10.89.0.0/24".to_string()]);
+            .insert((env(), "ru".to_string(), String::new()), vec!["10.89.0.0/24".to_string()]);
         let quota = HashSet::new();
         let env_errors = HashMap::new();
         let blocks: HashMap<Env, Vec<IpAddrMask>> =
@@ -840,7 +844,7 @@ mod tests {
         let mut state = state_with(device_row(sub, dev), full);
         state
             .pool_networks
-            .insert((env(), "eu".to_string()), vec!["10.88.0.0/24".to_string()]);
+            .insert((env(), "eu".to_string(), String::new()), vec!["10.88.0.0/24".to_string()]);
         let quota = HashSet::new();
         let env_errors = HashMap::new();
         let blocks: HashMap<Env, Vec<IpAddrMask>> =

@@ -420,6 +420,7 @@ fn inbound_label(tag: Tag) -> &'static str {
         Tag::Mtproto => "MTProto",
         Tag::Vmess => "VMess",
         Tag::AmneziaPeer => "AmneziaWG (peer)",
+        Tag::AmneziaPeer31 => "AmneziaWG 3.1 (peer)",
         Tag::WireguardPeer => "WireGuard (peer)",
     }
 }

@@ -383,7 +383,7 @@ where
             // Peer protocols are minted by the api itself (`POST /v1/peers`):
             // the client brings the key and the address comes from the env
             // blocks, so a premium share must not create them as connections.
-            Tag::AmneziaPeer | Tag::WireguardPeer => {
+            Tag::AmneziaPeer | Tag::AmneziaPeer31 | Tag::WireguardPeer => {
                 return Ok(http::bad_request(
                     "peer protocols are created via POST /v1/peers",
                 ))

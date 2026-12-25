@@ -177,7 +177,7 @@ impl Topic {
             Tag::AmneziaWg | Tag::AmneziaWgMobile => Some(Topic::UpdatesAwg(env.clone())),
             Tag::Hysteria2 | Tag::Mtproto => None,
             // Peers travel on their own topics, never on a connection family.
-            Tag::AmneziaPeer | Tag::WireguardPeer => None,
+            Tag::AmneziaPeer | Tag::AmneziaPeer31 | Tag::WireguardPeer => None,
         }
     }
 

@@ -1032,7 +1032,10 @@ fn pool_cards<N: NodeStorageOperations>(
             Option<serde_json::Value>,
             Option<serde_json::Value>,
         ) = match proto {
-            CardProto::Peer(PeerProto::Amnezia) => {
+            // 3.1 carries the same client-facing fields as 2.0: public key,
+            // mtu, dns, keepalive and the whole obfuscation profile. Only the
+            // tag differs, and that is what keeps the two variants apart.
+            CardProto::Peer(PeerProto::Amnezia) | CardProto::Peer(PeerProto::Amnezia31) => {
                 let Some(awg) = inbound.awg.as_ref() else {
                     continue;
                 };
@@ -2018,7 +2021,8 @@ where
     let (mut blocks, mut used) = {
         let mem = memory.memory.read().await;
         (
-            mem.peers_state.block_masks_for(&env, pool.as_deref()),
+            mem.peers_state
+                .block_masks_for(&env, pool.as_deref(), Some(proto.as_str())),
             mem.peers_state.peers.used_in(&env),
         )
     };
@@ -2513,7 +2517,11 @@ where
                     let mem = memory.memory.read().await;
                     (
                         mem.peers_state
-                            .block_masks_for(&target.env, Some(target.pool.as_str())),
+                            .block_masks_for(
+                                &target.env,
+                                Some(target.pool.as_str()),
+                                Some(target.proto.as_str()),
+                            ),
                         mem.peers_state.peers.used_in(&target.env),
                     )
                 };

@@ -1735,7 +1735,7 @@ where
             Some(pool) => mem
                 .peers_state
                 .pool_networks
-                .entry((env.clone(), pool))
+                .entry((env.clone(), pool, String::new()))
                 .or_default()
                 .push(block.to_string()),
             None => mem
@@ -1794,9 +1794,18 @@ where
             rows.push(serde_json::json!({ "env": env.to_string(), "pool": null, "subnet": block }));
         }
     }
-    for ((env, pool), blocks) in pool_blocks {
+    for ((env, pool, proto), blocks) in &pool_blocks {
         for block in blocks {
-            rows.push(serde_json::json!({ "env": env.to_string(), "pool": pool, "subnet": block }));
+            rows.push(serde_json::json!({
+                "env": env.to_string(),
+                "pool": pool,
+                "proto": if proto.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(proto.clone())
+                },
+                "subnet": block,
+            }));
         }
     }
 

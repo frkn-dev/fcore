@@ -265,6 +265,11 @@ impl Plane {
 #[serde(rename_all = "snake_case")]
 pub enum PeerProto {
     Amnezia,
+    /// AmneziaWG 3.1: the same key-and-address model as `Amnezia`, a different
+    /// kernel module and handshake profile. A separate protocol (not a pool
+    /// suffix) so one pool can hand out both generations as two card variants
+    /// with their own subnets.
+    Amnezia31,
     Wireguard,
 }
 
@@ -272,6 +277,7 @@ impl PeerProto {
     pub fn as_str(self) -> &'static str {
         match self {
             PeerProto::Amnezia => "amnezia_peer",
+            PeerProto::Amnezia31 => "amnezia_peer31",
             PeerProto::Wireguard => "wireguard_peer",
         }
     }
@@ -279,6 +285,7 @@ impl PeerProto {
     pub fn tag(self) -> Tag {
         match self {
             PeerProto::Amnezia => Tag::AmneziaPeer,
+            PeerProto::Amnezia31 => Tag::AmneziaPeer31,
             PeerProto::Wireguard => Tag::WireguardPeer,
         }
     }
@@ -286,6 +293,7 @@ impl PeerProto {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "amnezia_peer" | "amnezia" => Some(PeerProto::Amnezia),
+            "amnezia_peer31" | "amnezia31" => Some(PeerProto::Amnezia31),
             "wireguard_peer" | "wireguard" => Some(PeerProto::Wireguard),
             _ => None,
         }
@@ -294,6 +302,7 @@ impl PeerProto {
     pub fn from_tag(tag: Tag) -> Option<Self> {
         match tag {
             Tag::AmneziaPeer => Some(PeerProto::Amnezia),
+            Tag::AmneziaPeer31 => Some(PeerProto::Amnezia31),
             Tag::WireguardPeer => Some(PeerProto::Wireguard),
             _ => None,
         }

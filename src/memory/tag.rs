@@ -76,6 +76,12 @@ pub enum ProtoTag {
     AmneziaPeer,
     #[serde(rename = "WireguardPeer")]
     WireguardPeer,
+    // AmneziaWG 3.1 on the peers plane: same key-and-address model as
+    // `AmneziaPeer`, a different kernel module and handshake profile. Its own
+    // tag is what lets one pool carry both generations as two card variants —
+    // `pool_inbounds_conflict` compares per tag, so 2.0 and 3.1 never collide.
+    #[serde(rename = "AmneziaPeer31")]
+    AmneziaPeer31,
 }
 
 impl fmt::Display for ProtoTag {
@@ -94,6 +100,7 @@ impl fmt::Display for ProtoTag {
             ProtoTag::AmneziaWgMobile => write!(f, "AmneziaWgMobile"),
             ProtoTag::AmneziaPeer => write!(f, "AmneziaPeer"),
             ProtoTag::WireguardPeer => write!(f, "WireguardPeer"),
+            ProtoTag::AmneziaPeer31 => write!(f, "AmneziaPeer31"),
         }
     }
 }
@@ -122,7 +129,10 @@ impl ProtoTag {
     /// The peer protocols: the client brings the key, the api brings the
     /// address. Their state lives in `peers`, not in `connections`.
     pub fn is_peer(&self) -> bool {
-        matches!(self, ProtoTag::AmneziaPeer | ProtoTag::WireguardPeer)
+        matches!(
+            self,
+            ProtoTag::AmneziaPeer | ProtoTag::WireguardPeer | ProtoTag::AmneziaPeer31
+        )
     }
 
     pub fn is_shadowsocks(&self) -> bool {
@@ -160,6 +170,7 @@ impl std::str::FromStr for ProtoTag {
             "AmneziaWgMobile" => Ok(ProtoTag::AmneziaWgMobile),
             "AmneziaPeer" => Ok(ProtoTag::AmneziaPeer),
             "WireguardPeer" => Ok(ProtoTag::WireguardPeer),
+            "AmneziaPeer31" => Ok(ProtoTag::AmneziaPeer31),
             "Hysteria2" => Ok(ProtoTag::Hysteria2),
             "Mtproto" => Ok(ProtoTag::Mtproto),
             _ => Err(()),
