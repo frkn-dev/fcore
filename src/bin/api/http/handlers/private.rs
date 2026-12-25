@@ -290,6 +290,21 @@ fn awg_protos(node: &fcore::Node) -> Vec<Tag> {
         .collect()
 }
 
+/// The protocols a v2 user of this account may be granted, read off the nodes
+/// that actually announce them.
+///
+/// The v1 twin above (`awg_protos`) looks for `amnezia_wg` inbounds, which no
+/// updated node advertises any more — a shard on the peer plane answers with an
+/// empty list and the invite fails with "no servers". Hysteria2 stays out of
+/// scope for the same reason it did before: per-node isolation on the node side
+/// is not reliable there yet.
+fn peer_protos(node: &fcore::Node) -> Vec<Tag> {
+    [Tag::AmneziaPeer, Tag::AmneziaPeer31]
+        .into_iter()
+        .filter(|tag| node.inbounds.values().any(|i| i.tag == *tag))
+        .collect()
+}
+
 /// Reverse of the creation plan: reads a user's connections and tells whether
 /// it is in all-servers mode (at least one unpinned connection) or which
 /// nodes it is pinned to.
@@ -2203,66 +2218,42 @@ where
     };
     let mobile_net_configured = awg_mobile_network.is_some();
 
-    let (plans, node_ids) = {
+    // Which protocols this shard serves to a v2 user, and its nodes (returned
+    // for information only: on the peer plane a user is granted the shard, not
+    // individual nodes, so there is nothing to pin).
+    let (grant_protos, node_ids) = {
         let mem = memory.memory.read().await;
         let env_nodes: Vec<Node> = mem.nodes.get_by_env(&env).unwrap_or_default();
 
-        let protos_of = |node: &Node| -> Vec<Tag> {
-            awg_protos(node)
-                .into_iter()
-                .filter(|tag| *tag != Tag::AmneziaWgMobile || mobile_net_configured)
-                .collect()
-        };
-
-        let mut plans: Vec<UserConnPlan> = Vec::new();
-        let mut node_ids: Vec<Uuid> = Vec::new();
-
-        if req.all_servers {
-            let mut protos: Vec<Tag> = Vec::new();
-            for node in &env_nodes {
-                for tag in protos_of(node) {
-                    if !protos.contains(&tag) {
-                        protos.push(tag);
-                    }
+        let mut protos: Vec<Tag> = Vec::new();
+        for node in &env_nodes {
+            for tag in peer_protos(node) {
+                if !protos.contains(&tag) {
+                    protos.push(tag);
                 }
             }
-            plans = protos
-                .into_iter()
-                .map(|proto| UserConnPlan {
-                    proto,
-                    node_id: None,
-                })
-                .collect();
-        } else {
+        }
+        if !req.all_servers {
+            // Keep the contract of the endpoint: a caller that pins nodes is
+            // answered honestly instead of getting a silent shard-wide grant.
             for id in &req.node_ids {
-                let Some(node) = env_nodes.iter().find(|node| node.uuid == *id) else {
+                if !env_nodes.iter().any(|node| node.uuid == *id) {
                     return Ok(match mem.nodes.get_by_id(id) {
                         Some(_) => forbidden("node belongs to another account").into_response(),
                         None => http::not_found("node not found").into_response(),
                     });
-                };
-                let protos = protos_of(node);
-                if protos.is_empty() {
-                    return Ok(http::bad_request("node has no amnezia-wg inbound").into_response());
-                }
-                node_ids.push(*id);
-                for proto in protos {
-                    plans.push(UserConnPlan {
-                        proto,
-                        node_id: Some(*id),
-                    });
                 }
             }
         }
-
-        if plans.is_empty() {
-            return Ok(
-                http::bad_request("the account has no amnezia-wg servers yet").into_response(),
-            );
-        }
-
-        (plans, node_ids)
+        (
+            protos,
+            env_nodes.iter().map(|node| node.uuid).collect::<Vec<Uuid>>(),
+        )
     };
+
+    if grant_protos.is_empty() {
+        return Ok(http::bad_request("the shard has no peer servers yet").into_response());
+    }
 
     // Reserve the user slot under the account's cap: lock the account row,
     // count its live children and insert the child in one transaction, so two
@@ -2295,35 +2286,26 @@ where
         mem.subscriptions.add(child.clone().into());
     }
 
-    let mut created: Vec<(Uuid, Tag, Option<Uuid>)> = Vec::new();
-    for plan in &plans {
-        match super::connection::create_connection_inner(
-            &env,
-            plan.proto,
-            Some(child_id),
-            None,
-            None,
-            plan.node_id,
-            Some(ISSUED_VIA_USER.to_string()),
-            true,
-            &memory,
-            &wg_network,
-            &awg_network,
-            &awg_mobile_network,
-        )
+    // No connection is minted any more: the user gets a grant on the shard and
+    // the app allocates its own peers on first launch, exactly like a customer
+    // bought on the site. A failure here leaves the child with no access, so it
+    // takes the same rollback path the mint used to.
+    match memory
+        .db
+        .peers()
+        .upsert_grant(child_id, &env, &grant_protos, ISSUED_VIA_USER, None, None)
         .await
-        {
-            Ok((conn_id, _)) => created.push((conn_id, plan.proto, plan.node_id)),
-            Err(e) => {
-                tracing::error!(
-                    "private user mint failed (proto {:?}, node {:?}): {}",
-                    plan.proto,
-                    plan.node_id,
-                    e
-                );
-                rollback_private_user(&memory, child_id, &created).await;
-                return Ok(http::internal_error("create failed").into_response());
-            }
+    {
+        Ok(row) => {
+            // Serve the new grant from memory before the next prepare asks for
+            // it: the api answers prepare out of the cache, not the database.
+            let mut mem = memory.memory.write().await;
+            mem.peers_state.access.insert(child_id, row);
+        }
+        Err(e) => {
+            tracing::error!("private user grant failed (env {:?}): {}", env, e);
+            rollback_private_user(&memory, child_id, &[]).await;
+            return Ok(http::internal_error("create failed").into_response());
         }
     }
 
@@ -2334,16 +2316,9 @@ where
             response: Some(PrivateUserResponse {
                 subscription_id: child_id,
                 subscription_url: user_subscription_url(child_id),
-                all_servers: req.all_servers,
+                all_servers: true,
                 node_ids,
-                connections: created
-                    .iter()
-                    .map(|(id, proto, node_id)| PrivateUserConnection {
-                        id: *id,
-                        proto: proto.to_string(),
-                        node_id: *node_id,
-                    })
-                    .collect(),
+                connections: Vec::new(),
                 users,
             }),
         }),
@@ -2382,20 +2357,23 @@ where
             .into_iter()
             .filter(|child| !child.is_deleted())
             .map(|child| {
-                let conns: Vec<(Option<Uuid>, bool)> = mem
-                    .connections
-                    .get_by_subscription_id(&child.id())
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|(id, conn)| (mem.conn_nodes.get(id).copied(), conn.get_deleted()))
-                    .collect();
-                let (all_servers, node_ids) = user_node_selection(&conns);
+                // Access on the peer plane, not the retired v1 connection plane.
+                // Counting `mem.connections` here made every reseller user read
+                // "0 servers, 0 connections" once v1 minting stopped: the rows
+                // exist but nothing writes them any more, so the panel showed a
+                // per-user zero that looked like a broken account.
+                //
+                // The v2 plane has no per-node pin to read back — a peer belongs
+                // to an env, not to a chosen node — so the scope is always "all
+                // servers of the shard" and the number is the live peers of the
+                // child subscription.
+                let peers = mem.peers_state.peers.live_of_sub(&child.id());
                 PrivateUserListItem {
                     subscription_id: child.id(),
                     subscription_url: user_subscription_url(child.id()),
-                    all_servers,
-                    node_ids,
-                    connections: conns.iter().filter(|(_, deleted)| !*deleted).count(),
+                    all_servers: true,
+                    node_ids: Vec::new(),
+                    connections: peers.len(),
                     created_at: child.created_at(),
                 }
             })
