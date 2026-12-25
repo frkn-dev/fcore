@@ -200,9 +200,7 @@ where
             }
         }
 
-        let publisher = Publisher::new(&settings.service.updates_endpoint_zmq)
-            .await?
-            .with_legacy_envs(settings.service.legacy_topic_envs.clone());
+        let publisher = Publisher::new(&settings.service.updates_endpoint_zmq).await?;
         let mem_sync = MemSync::new(mem.clone(), db.clone(), publisher)
             .with_own_nodes_default(settings.service.private.default_own_nodes_limit);
         let metric_storage = match MetricStorage::load_snapshot(
