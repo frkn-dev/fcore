@@ -925,13 +925,6 @@ where
             .and_then(put_subscription_handler);
 
         // Connections Routes
-        let get_a_connection_route = warp::path!("connection")
-            .and(warp::get())
-            .and(mgmt_auth.clone())
-            .and(warp::query::<ConnQueryParam>())
-            .and(with_sync(self.sync.clone()))
-            .and_then(get_connection_handler);
-
         let get_wg_connections_info_route = warp::path!("info" / "connections" / "wireguard")
             .and(warp::get())
             .and(warp::query::<ConnectionInfoRequest>())
@@ -1031,45 +1024,6 @@ where
             .and(with_sync(self.sync.clone()))
             .and(with_connections_count_limiter)
             .and_then(crate::http::handlers::connection::connections_count_handler);
-
-        let post_connection_route = warp::post()
-            .and(warp::path("connection"))
-            .and(warp::path::end())
-            .and(mgmt_auth.clone())
-            .and(warp::body::json())
-            .and(with_sync(self.sync.clone()))
-            .and(with_param_ipaddrmask(params.wireguard_network.clone()))
-            .and(with_param_ipaddrmask(
-                params.amnezia_wireguard_network.clone(),
-            ))
-            .and(warp::any().map({
-                let net = params.amnezia_wireguard_mobile_network.clone();
-                move || net.clone()
-            }))
-            .and(with_param_bool(params.traffic_mode_enabled))
-            .and(warp::any().map({
-                let metered = params.metered_conns.clone();
-                move || metered.clone()
-            }))
-            .and_then(create_connection_handler);
-
-        let post_connection_feed_route = warp::post()
-            .and(warp::path("connection"))
-            .and(warp::path::param::<Uuid>())
-            .and(warp::path("feed"))
-            .and(warp::path::end())
-            .and(mgmt_auth.clone())
-            .and(warp::body::json::<ConnectionFeedRequest>())
-            .and(with_sync(self.sync.clone()))
-            .and_then(set_connection_feed_handler);
-
-        let delete_connection_route = warp::delete()
-            .and(warp::path("connection"))
-            .and(warp::path::end())
-            .and(mgmt_auth.clone())
-            .and(warp::query::<ConnQueryParam>())
-            .and(with_sync(self.sync.clone()))
-            .and_then(delete_connection_handler);
 
         // Share token management (service token auth — the site's mrkting
         // proxy calls these; the app uses the AGW /v1/share* routes).
@@ -1173,68 +1127,6 @@ where
 
         let activate_conn_resolver = params.conn_resolver();
         let mrkting_config = params.mrkting.clone();
-
-        let post_activate_key_route = warp::post()
-            .and(warp::path("key"))
-            .and(warp::path("activate"))
-            .and(warp::path::end())
-            .and(warp::body::json())
-            .and(warp::header::optional::<String>("x-trace-id"))
-            .and(with_sync(self.sync.clone()))
-            .and(with_param_ipaddrmask(params.wireguard_network.clone()))
-            .and(with_param_ipaddrmask(
-                params.amnezia_wireguard_network.clone(),
-            ))
-            .and(warp::any().map({
-                let net = params.amnezia_wireguard_mobile_network.clone();
-                move || net.clone()
-            }))
-            .and(warp::any().map(move || activate_conn_resolver.clone()))
-            .and(warp::any().map(move || mrkting_config.clone()))
-            // The peer plane for new activations: the payer gets a grant on a
-            // shard, and v1 connections are still created from that grant, so a
-            // client without card support keeps working. `activation_peers_origins`
-            // narrows it to a list of callers (beta first), and products a shard
-            // does not serve fall back to the legacy flow inside the handler.
-            .and(warp::header::optional::<String>("origin"))
-            .and(warp::any().map({
-                let origins = peers_cfg.activation_peers_origins.clone();
-                move || origins.clone()
-            }))
-            .and_then(
-                |req,
-                 trace_id: Option<String>,
-                 sync: MemSync<N, C, S>,
-                 wg: fcore::IpAddrMask,
-                 awg: fcore::IpAddrMask,
-                 awg_mobile: Option<fcore::IpAddrMask>,
-                 resolver: crate::entitlements::ConnResolver,
-                 mrkting: Option<crate::config::MrktingConfig>,
-                 origin: Option<String>,
-                 origins: Option<Vec<String>>| async move {
-                    use crate::http::handlers::key::ActivationFlow;
-                    let flow = match origins {
-                        None => ActivationFlow::Peers,
-                        Some(list) => {
-                            let matched = origin.as_deref().is_some_and(|o| {
-                                let o = o.trim_end_matches('/');
-                                list.iter().any(|allowed| {
-                                    allowed.trim_end_matches('/').eq_ignore_ascii_case(o)
-                                })
-                            });
-                            if matched {
-                                ActivationFlow::Peers
-                            } else {
-                                ActivationFlow::Legacy
-                            }
-                        }
-                    };
-                    post_activate_key_handler(
-                        req, trace_id, sync, wg, awg, awg_mobile, resolver, mrkting, flow,
-                    )
-                    .await
-                },
-            );
 
         // New flow: same body as /v1/key/activate, but access is granted from
         // shards and grants. The site points here when testing is over; there
@@ -2621,17 +2513,13 @@ where
             .or(get_clusters_route)
             .or(get_cluster_nodes_route)
             // Connection
-            .or(post_connection_route)
-            .or(post_connection_feed_route)
             .or(post_connections_sync_route)
             .or(post_connections_count_route)
             .or(post_snapshot_drift_route)
             .or(post_watchcat_event_route)
-            .or(delete_connection_route)
             .or(get_mtproto_connections_info_route)
             .or(get_wg_connections_info_route)
             .or(get_awg_connections_info_route)
-            .or(get_a_connection_route)
             // Share (mgmt)
             .or(post_share_all_mgmt_route)
             .or(post_shares_mgmt_route)
@@ -2642,7 +2530,6 @@ where
             // Key
             .or(get_key_validation_route)
             .or(post_key_route)
-            .or(post_activate_key_route)
             .or(post_activate_peers_route)
             // Amnezia
             .or(post_amnezia_services_route)

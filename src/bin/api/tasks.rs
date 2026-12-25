@@ -12,7 +12,7 @@ use fcore::{
 };
 
 use super::{
-    http::handlers::connection::{create_connection_inner, ensure_enabled_connections},
+    http::handlers::connection::create_connection_inner,
     mrkting,
     postgres::{connection::ConnWatermark, peers::PeerWatermark, pg::Tasks as MemoryCacheTasks},
     service::{Cache, Service},
@@ -597,15 +597,12 @@ where
                         }
                     };
 
-                ensure_enabled_connections(
-                    sub_id,
-                    &conns_map,
-                    &self.sync,
-                    &self.settings.service.wireguard_network,
-                    &self.settings.service.amnezia_wireguard_network,
-                    &self.settings.service.amnezia_wireguard_mobile_network,
-                )
-                .await;
+                // No v1 top-up: the reconcile loop only ever *drains* the v1
+                // plane now. `ensure_enabled_connections` used to mint one
+                // config per (env, tag) the subscription was entitled to, which
+                // kept resurrecting servers that are gone — the app listed them
+                // and every connect died. What remains is the prune below: a
+                // connection no grant covers is removed.
 
                 // After the ensure, so a pair the grants do cover is never a
                 // candidate: only what is left unentitled can go.
