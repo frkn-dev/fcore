@@ -1,6 +1,6 @@
 [package]
 name = "fcore"
-version = "0.7.127"
+version = "0.7.128"
 edition = "2021"
 build = "build.rs"
 
