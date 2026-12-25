@@ -35,6 +35,13 @@ pub struct ServiceSettings {
     #[cfg(feature = "amnezia-wg")]
     #[serde(default)]
     pub awg_peers: AmneziaWgConfig,
+    /// Peers plane for AmneziaWG 3.1: its own interface and its own subnet, so
+    /// one node serves both generations of the same pool. Disabled unless the
+    /// section is present; a node without it simply announces no 3.1 inbound
+    /// and the card shows a single pill.
+    #[cfg(feature = "amnezia-wg")]
+    #[serde(default)]
+    pub awg_peers31: AmneziaWgConfig,
     /// Peers plane over plain WireGuard (routers, Linux clients).
     #[cfg(feature = "wireguard")]
     #[serde(default)]

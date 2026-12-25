@@ -414,6 +414,7 @@ impl Node {
         #[cfg(feature = "amnezia-wg")] awg_config: Option<AmneziaWgSettings>,
         #[cfg(feature = "amnezia-wg")] awg_mobile_config: Option<AmneziaWgSettings>,
         #[cfg(feature = "amnezia-wg")] awg_peers_config: Option<AmneziaWgSettings>,
+        #[cfg(feature = "amnezia-wg")] awg_peers31_config: Option<AmneziaWgSettings>,
         #[cfg(feature = "wireguard")] wg_peers_config: Option<WireguardSettings>,
         h2_config: Option<H2Settings>,
     ) -> Self {
@@ -493,6 +494,25 @@ impl Node {
                         tag: Tag::AmneziaPeer,
                         stream_settings: None,
                         awg: awg_peers_config,
+                        wg: None,
+                        h2: None,
+                        mtproto_secret: None,
+                    },
+                );
+            }
+
+            // AmneziaWG 3.1 peers plane: the same shape under its own tag.
+            // The api treats it as a protocol of the same pool, so the card
+            // carries both generations and the app shows two pills.
+            #[cfg(feature = "amnezia-wg")]
+            if let Some(ref config) = awg_peers31_config {
+                inbounds.insert(
+                    Tag::AmneziaPeer31,
+                    Inbound {
+                        port: config.interface.listen_port,
+                        tag: Tag::AmneziaPeer31,
+                        stream_settings: None,
+                        awg: awg_peers31_config,
                         wg: None,
                         h2: None,
                         mtproto_secret: None,

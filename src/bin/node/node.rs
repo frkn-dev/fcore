@@ -58,6 +58,9 @@ where
     /// programs them.
     #[cfg(feature = "amnezia-wg")]
     pub awg_peers_client: Option<AwgInterface>,
+    /// AmneziaWG 3.1 peers plane: its own interface, its own subnet.
+    #[cfg(feature = "amnezia-wg")]
+    pub awg_peers31_client: Option<AwgInterface>,
     #[cfg(feature = "wireguard")]
     pub wg_peers_client: Option<WgApi>,
     /// Wakes the write-through snapshot task after an applied message.
@@ -78,6 +81,7 @@ where
         #[cfg(feature = "amnezia-wg")] awg_client: Option<AwgInterface>,
         #[cfg(feature = "amnezia-wg")] awg_mobile_client: Option<AwgInterface>,
         #[cfg(feature = "amnezia-wg")] awg_peers_client: Option<AwgInterface>,
+        #[cfg(feature = "amnezia-wg")] awg_peers31_client: Option<AwgInterface>,
         #[cfg(feature = "wireguard")] wg_peers_client: Option<WgApi>,
     ) -> Self {
         let memory = Arc::new(RwLock::new(Connections::default()));
@@ -100,6 +104,7 @@ where
             awg_mobile_client,
             #[cfg(feature = "amnezia-wg")]
             awg_peers_client,
+            awg_peers31_client,
             #[cfg(feature = "wireguard")]
             wg_peers_client,
             snapshot_wake: Arc::new(tokio::sync::Notify::new()),
@@ -231,6 +236,50 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
     // The node only connects; bringing the device up is the operator's job
     // (awg-quick / wg-quick), and a missing device is a hard error because a
     // node that silently skips peers would strand every tunnel of its env.
+    // AmneziaWG 3.1 peers plane. Same contract as `[awg_peers]`: the node only
+    // connects to an interface the operator brought up, and a missing device is
+    // a hard error. Its own section means its own interface and subnet, which
+    // is exactly what keeps 2.0 and 3.1 apart inside one pool.
+    #[cfg(feature = "amnezia-wg")]
+    let (awg_peers31_client, awg_peers31_config) = if settings.awg_peers31.enabled {
+        let raw_config = AmneziaWgServerConfig::from_file(&settings.awg_peers31.path)?;
+        let mut awg: AmneziaWgSettings = raw_config.try_into()?;
+        awg.keepalive = settings.awg_peers31.keepalive;
+
+        debug!(
+            "amneziawg 3.1 peers: iface {}, {:?}:{}, mtu {:?}",
+            awg.interface.interface,
+            awg.interface.address,
+            awg.interface.listen_port,
+            awg.interface.mtu
+        );
+
+        let client = AwgInterface::connect(awg.interface.interface.clone()).map_err(|e| {
+            Error::Custom(format!(
+                "Cannot connect to AWG 3.1 peers interface '{}': {}. Bring it up with \
+                 `awg-quick up <iface>` first.",
+                awg.interface.interface, e
+            ))
+        })?;
+        let _device = client.get_device().map_err(|e| {
+            Error::Custom(format!(
+                "AWG 3.1 peers interface '{}' is not usable: {}. Bring it up with \
+                 `awg-quick up <iface>` first.",
+                awg.interface.interface, e
+            ))
+        })?;
+
+        if let Some(ref obf) = awg.obfuscation {
+            client.set_obfuscation_params(obf).map_err(|e| {
+                Error::Custom(format!("Cannot configure AWG 3.1 peers obfuscation: {}", e))
+            })?;
+        }
+
+        (Some(client), Some(awg))
+    } else {
+        (None, None)
+    };
+
     #[cfg(feature = "amnezia-wg")]
     let (awg_peers_client, awg_peers_config) = if settings.awg_peers.enabled {
         let raw_config = AmneziaWgServerConfig::from_file(&settings.awg_peers.path)?;
@@ -344,6 +393,8 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
         awg_mobile_config,
         #[cfg(feature = "amnezia-wg")]
         awg_peers_config,
+        #[cfg(feature = "amnezia-wg")]
+        awg_peers31_config,
         #[cfg(feature = "wireguard")]
         wg_peers_config,
         h2_config,
@@ -411,6 +462,7 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
         awg_mobile_client.clone(),
         #[cfg(feature = "amnezia-wg")]
         awg_peers_client.clone(),
+        awg_peers31_client.clone(),
         #[cfg(feature = "wireguard")]
         wg_peers_client.clone(),
     ));

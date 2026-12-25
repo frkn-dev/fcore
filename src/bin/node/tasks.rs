@@ -812,6 +812,8 @@ where
     pub(crate) async fn reconcile_peers_with_mirror(&self) {
         #[cfg(feature = "amnezia-wg")]
         self.reconcile_tag(Tag::AmneziaPeer).await;
+        #[cfg(feature = "amnezia-wg")]
+        self.reconcile_tag(Tag::AmneziaPeer31).await;
         #[cfg(feature = "wireguard")]
         self.reconcile_tag(Tag::WireguardPeer).await;
     }
@@ -914,11 +916,15 @@ where
         }
         match tag {
             #[cfg(feature = "amnezia-wg")]
-            Tag::AmneziaPeer => {
-                let api = self
-                    .awg_peers_client
-                    .as_ref()
-                    .ok_or_else(|| Error::Custom("AWG peers interface is not configured".into()))?;
+            Tag::AmneziaPeer | Tag::AmneziaPeer31 => {
+                // Two generations, two interfaces: the tag picks the client.
+                let api = match tag {
+                    Tag::AmneziaPeer31 => self.awg_peers31_client.as_ref(),
+                    _ => self.awg_peers_client.as_ref(),
+                }
+                .ok_or_else(|| {
+                    Error::Custom(format!("AWG peers interface for {tag:?} is not configured"))
+                })?;
                 let key = AwgInterface::decode_pubkey(public_key)?;
 
                 match change {
@@ -995,10 +1001,14 @@ where
     ) -> Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
         match tag {
             #[cfg(feature = "amnezia-wg")]
-            Tag::AmneziaPeer => {
+            Tag::AmneziaPeer | Tag::AmneziaPeer31 => {
                 use base64::Engine;
 
-                let Some(api) = self.awg_peers_client.as_ref() else {
+                let api = match tag {
+                    Tag::AmneziaPeer31 => self.awg_peers31_client.as_ref(),
+                    _ => self.awg_peers_client.as_ref(),
+                };
+                let Some(api) = api else {
                     return Ok(Default::default());
                 };
                 let device = api.get_device().map_err(|e| {
