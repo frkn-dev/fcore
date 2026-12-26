@@ -1232,7 +1232,7 @@ where
             };
 
             for (node_id, env, pool, tags) in nodes {
-                for tag in tags {
+                for tag in tags.iter().cloned() {
                     let Some(proto) = peer_proto_label(tag) else {
                         continue;
                     };
@@ -1269,7 +1269,13 @@ where
                         node_id,
                         &env,
                         pool.as_deref(),
-                        &[tag],
+                        // The authoritative set is per node, across every peer
+                        // tag it serves: a node prunes the mirror to what the
+                        // batch listed, so sending one tag re-announces that
+                        // tag and wipes the other one (with `[awg_peers]` +
+                        // `[awg_peers31]` the 3.1 peers vanished from the
+                        // kernel on every resync of the 2.0 tag).
+                        &tags,
                     )
                     .await;
                     last_push.insert(node_id, std::time::Instant::now());
