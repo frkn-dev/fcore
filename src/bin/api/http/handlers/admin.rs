@@ -1269,7 +1269,11 @@ where
     // Peer tags only: `assign_grant` extends them with whatever the chosen shard
     // actually announces, so the gift carries cards without naming protocols a
     // shard cannot build.
-    let protos = vec![fcore::Tag::AmneziaPeer, fcore::Tag::WireguardPeer];
+    let protos = vec![
+        fcore::Tag::AmneziaPeer,
+        fcore::Tag::AmneziaPeer31,
+        fcore::Tag::WireguardPeer,
+    ];
     match memory
         .db
         .peers()
@@ -1308,6 +1312,108 @@ pub struct AdminGiftBytesRequest {
     /// Gift traffic: folded into the live metered grant, or into a fresh one
     /// when the subscription has none (unlimited plan or no grant at all).
     pub bytes: i64,
+    /// Shard to put the gift on. Without it the gift goes wherever the lite plan
+    /// assigns, which is not what an operator means by «5 GiB on sd0001».
+    #[serde(default)]
+    pub env: Option<String>,
+    /// Protocols of a grant created here. Default: the peer tags the shard
+    /// announces, so the gift never names a card no node can build.
+    #[serde(default)]
+    pub protos: Option<Vec<fcore::Tag>>,
+}
+
+
+/// Gift traffic onto a shard the operator names, creating the grant when the
+/// subscription has none there.
+///
+/// The plain gift path lets the lite plan pick the shard, which cannot express
+/// «5 GiB on sd0001»: for a subscription that already owns an unlimited grant
+/// elsewhere the bytes would land on a different park, or nowhere. Protocols
+/// default to the peer tags the shard announces, so a gift never paints a card
+/// the nodes cannot serve.
+async fn gift_grant_on_env<N, C, S>(
+    memory: &MemSync<N, C, S>,
+    subscription_id: uuid::Uuid,
+    env_name: &str,
+    bytes: i64,
+    protos: Option<Vec<fcore::Tag>>,
+) -> fcore::Result<Option<i64>>
+where
+    N: NodeStorageOperations + Sync + Send + Clone + 'static,
+    C: ConnectionApiOperations
+        + ConnectionBaseOperations
+        + Sync
+        + Send
+        + Clone
+        + 'static
+        + From<Connection>
+        + PartialEq,
+    Connection: From<C>,
+    S: SubscriptionOperations + Send + Sync + Clone + 'static + PartialEq + From<Subscription>,
+{
+    let env = match fcore::Env::from_str(env_name) {
+        Ok(env) => env,
+        Err(_) => fcore::Env::Custom(env_name.to_string()),
+    };
+    let announced = super::peers::announced_inbounds(memory).await;
+    let served = announced.get(env_name).cloned().unwrap_or_default();
+    let protos = match protos {
+        Some(list) if !list.is_empty() => list,
+        _ => {
+            let mut list: Vec<fcore::Tag> = served
+                .iter()
+                .copied()
+                .filter(|tag| tag.is_peer())
+                .collect();
+            list.sort_by_key(|tag| tag.to_string());
+            list
+        }
+    };
+    if protos.is_empty() {
+        tracing::error!(
+            "Gift bytes: {} announces no peer protocol, gift not created for {}",
+            env_name,
+            subscription_id
+        );
+        return Ok(None);
+    }
+
+    match memory
+        .db
+        .peers()
+        .upsert_grant(
+            subscription_id,
+            &env,
+            &protos,
+            "gift",
+            None,
+            Some(bytes),
+        )
+        .await
+    {
+        Ok(row) => {
+            let limit = row.traffic_limit;
+            // Write-through: the cabinet and `POST /v1/peers` read grants from
+            // memory, so an admin gift must land there without an api restart.
+            memory
+                .memory
+                .write()
+                .await
+                .peers_state
+                .access
+                .insert(subscription_id, row);
+            Ok(limit)
+        }
+        Err(e) => {
+            tracing::error!(
+                "Gift bytes: grant on {} failed for {}: {:?}",
+                env_name,
+                subscription_id,
+                e
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Credit gift traffic to a subscription: the analogue of `extend?gift=true`
@@ -1352,11 +1458,19 @@ where
     }
 
     // A live grant the gift can be added to: metered ones only, because an
-    // unlimited grant has no quota to raise.
+    // unlimited grant has no quota to raise. With an explicit shard only that
+    // shard's metered grant counts — a gift for sd0001 must not silently raise
+    // the quota of some other park.
     let target = match memory.db.peers().grants(subscription_id).await {
         Ok(grants) => {
-            let refs: Vec<&crate::postgres::peers::AccessRow> = grants.iter().collect();
-            crate::plans::live_metered_grant(&refs, chrono::Utc::now()).cloned()
+            let scoped: Vec<&crate::postgres::peers::AccessRow> = match req.env.as_deref() {
+                Some(name) => grants
+                    .iter()
+                    .filter(|grant| grant.env.to_string() == name)
+                    .collect(),
+                None => grants.iter().collect(),
+            };
+            crate::plans::live_metered_grant(&scoped, chrono::Utc::now()).cloned()
         }
         Err(e) => {
             error!(
@@ -1386,7 +1500,15 @@ where
         // No metered grant to top up: the gift becomes its own volume grant, so
         // the bytes are spendable instead of a receipt for nothing. A volume
         // plan carries no term, like a Super Duper purchase.
-        None => match grant_gift_grant(&memory, subscription_id, req.bytes).await {
+        // A named shard always gets its own pack: the plan-assigned shard would
+        // be the wrong park for «5 GiB on sd0001».
+        None => match match req.env.as_deref() {
+            Some(env_name) => {
+                gift_grant_on_env(&memory, subscription_id, env_name, req.bytes, req.protos.clone())
+                    .await
+            }
+            None => grant_gift_grant(&memory, subscription_id, req.bytes).await,
+        } {
             Ok(limit) => limit,
             Err(e) => {
                 error!(
