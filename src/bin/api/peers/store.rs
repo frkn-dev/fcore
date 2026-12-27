@@ -19,7 +19,17 @@ use uuid::Uuid;
 
 use fcore::Env;
 
+use crate::peers::PeerProto;
 use crate::postgres::peers::{AccessRow, DeviceRow, PeerRow};
+
+/// Wire name of a peer protocol (`amnezia_peer`, `amnezia_peer31`,
+/// `wireguard_peer`) — the spelling callers look up by (`PeerProto::as_str`),
+/// not the `AmneziaPeer` tag spelling.
+fn proto_key(proto: fcore::Tag) -> String {
+    PeerProto::from_tag(proto)
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| proto.to_string())
+}
 
 /// Live tunnels with the indexes validation needs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -27,11 +37,12 @@ pub struct PeerStore {
     by_id: HashMap<Uuid, PeerRow>,
     /// env → address → peer. One lookup answers "is this address free".
     by_env_addr: HashMap<Env, HashMap<Ipv4Addr, Uuid>>,
-    /// (env, pool, public key) → peer: idempotent creates and key collisions.
-    /// The pool is part of the identity: one key may hold a tunnel in every
-    /// pool of a shard (`POST /v1/peers/prepare`), while the same key twice in
-    /// one pool is still a retry of the same tunnel.
-    by_env_key: HashMap<(Env, Option<String>, String), Uuid>,
+    /// (env, pool, proto, public key) → peer: idempotent creates and key
+    /// collisions. One key holds one tunnel per (env, pool, proto) — the DB
+    /// unique index `peers_live_pool_key` has the same shape. `proto` is part
+    /// of the identity because one pool can carry two AWG inbounds on separate
+    /// interfaces (`amnezia_peer` and the 3.1 one), and a key may hold both.
+    by_env_key: HashMap<(Env, Option<String>, String, String), Uuid>,
     by_sub: HashMap<Uuid, HashSet<Uuid>>,
     by_device: HashMap<Uuid, HashSet<Uuid>>,
 }
@@ -62,7 +73,12 @@ impl PeerStore {
                 .insert(address, row.id);
         }
         self.by_env_key.insert(
-            (row.env.clone(), row.pool.clone(), row.public_key.clone()),
+            (
+                row.env.clone(),
+                row.pool.clone(),
+                proto_key(row.proto),
+                row.public_key.clone(),
+            ),
             row.id,
         );
         self.by_sub
@@ -94,8 +110,12 @@ impl PeerStore {
                 }
             }
         }
-        self.by_env_key
-            .remove(&(row.env.clone(), row.pool.clone(), row.public_key.clone()));
+        self.by_env_key.remove(&(
+            row.env.clone(),
+            row.pool.clone(),
+            proto_key(row.proto),
+            row.public_key.clone(),
+        ));
         if let Some(set) = self.by_sub.get_mut(&row.subscription_id) {
             set.remove(&id);
         }
@@ -118,41 +138,50 @@ impl PeerStore {
             .unwrap_or_default()
     }
 
-    /// Live tunnel of `(env, pool, public key)`.
+    /// Live tunnel of `(env, pool, proto, public key)`.
     ///
-    /// This is the idempotency lookup of every create, so `pool` is part of the
-    /// key: a device holds one tunnel per pool, and returning the tunnel of
-    /// another pool would name a config the caller did not ask for. `None` is
-    /// the manual form (`env` + `proto`) — it prefers an unpooled row and falls
-    /// back to any pool of the env, which is how it behaved before pools
-    /// became part of the identity.
+    /// This is the idempotency lookup of every create, so `pool` and `proto`
+    /// are part of the key: a device holds one tunnel per (pool, proto) — one
+    /// pool can have two AWG inbounds on separate interfaces — and returning
+    /// the tunnel of another pool would name a config the caller did not ask
+    /// for. `None` is the manual form (`env` + `proto`) — it prefers an
+    /// unpooled row and falls back to any pool of the env, which is how it
+    /// behaved before pools became part of the identity.
     pub fn live_by_key_in(
         &self,
         env: &Env,
         pool: Option<&str>,
+        proto: &str,
         public_key: &str,
     ) -> Option<&PeerRow> {
         if let Some(pool) = pool {
             return self
                 .by_env_key
-                .get(&(env.clone(), Some(pool.to_string()), public_key.to_string()))
+                .get(&(
+                    env.clone(),
+                    Some(pool.to_string()),
+                    proto.to_string(),
+                    public_key.to_string(),
+                ))
                 .and_then(|id| self.by_id.get(id));
         }
-        self.live_by_key(env, public_key)
+        self.by_env_key
+            .iter()
+            .filter(|((row_env, _pool, row_proto, key), _)| {
+                row_env == env && row_proto == proto && key == public_key
+            })
+            .min_by_key(|((_, pool, _, _), _)| pool.is_some())
+            .and_then(|(_, id)| self.by_id.get(id))
     }
 
     /// Any live tunnel with this key in the env: the unpooled row when there is
     /// one, otherwise any pool (the manual form's historical reading).
     pub fn live_by_key(&self, env: &Env, public_key: &str) -> Option<&PeerRow> {
         self.by_env_key
-            .get(&(env.clone(), None, public_key.to_string()))
-            .or_else(|| {
-                self.by_env_key
-                    .iter()
-                    .find(|((row_env, _pool, key), _)| row_env == env && key == public_key)
-                    .map(|(_, id)| id)
-            })
-            .and_then(|id| self.by_id.get(id))
+            .iter()
+            .filter(|((row_env, _pool, _proto, key), _)| row_env == env && key == public_key)
+            .min_by_key(|((_, pool, _, _), _)| pool.is_some())
+            .and_then(|(_, id)| self.by_id.get(id))
     }
 
     pub fn get(&self, id: &Uuid) -> Option<&PeerRow> {
@@ -1070,8 +1099,8 @@ mod per_pool_cap_tests {
             peer_in_pool("ru", "10.88.0.3"),
         ]);
 
-        let eu = state.peers.live_by_key_in(&Env::Ru, Some("eu"), "DEVKEY");
-        let ru = state.peers.live_by_key_in(&Env::Ru, Some("ru"), "DEVKEY");
+        let eu = state.peers.live_by_key_in(&Env::Ru, Some("eu"), "amnezia_peer", "DEVKEY");
+        let ru = state.peers.live_by_key_in(&Env::Ru, Some("ru"), "amnezia_peer", "DEVKEY");
         assert_eq!(eu.map(|p| p.address.as_str()), Some("10.88.0.2"));
         assert_eq!(ru.map(|p| p.address.as_str()), Some("10.88.0.3"));
         assert_ne!(eu.map(|p| p.id), ru.map(|p| p.id));
@@ -1079,11 +1108,11 @@ mod per_pool_cap_tests {
         // Another pool of the same env is still empty, and another env too.
         assert!(state
             .peers
-            .live_by_key_in(&Env::Ru, Some("us"), "DEVKEY")
+            .live_by_key_in(&Env::Ru, Some("us"), "amnezia_peer", "DEVKEY")
             .is_none());
         assert!(state
             .peers
-            .live_by_key_in(&Env::Dev, Some("eu"), "DEVKEY")
+            .live_by_key_in(&Env::Dev, Some("eu"), "amnezia_peer", "DEVKEY")
             .is_none());
 
         // Revoking one pool leaves the other, and frees the key for that pool.
@@ -1092,11 +1121,11 @@ mod per_pool_cap_tests {
         state.peers.remove_live(eu_id);
         assert!(state
             .peers
-            .live_by_key_in(&Env::Ru, Some("eu"), "DEVKEY")
+            .live_by_key_in(&Env::Ru, Some("eu"), "amnezia_peer", "DEVKEY")
             .is_none());
         assert!(state
             .peers
-            .live_by_key_in(&Env::Ru, Some("ru"), "DEVKEY")
+            .live_by_key_in(&Env::Ru, Some("ru"), "amnezia_peer", "DEVKEY")
             .is_some());
     }
 }
