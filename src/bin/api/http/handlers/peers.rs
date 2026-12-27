@@ -8,6 +8,7 @@
 //! address", not an error the user sees.
 
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -1696,28 +1697,21 @@ where
     Ok(device)
 }
 
-/// Hands a live tunnel over to a second subscription of the same physical
-/// device instead of answering `key_taken`.
+/// Revokes the tunnel a key already holds under another subscription, so the
+/// caller can mint a fresh peer for its own subscription instead of getting
+/// `key_taken`.
 ///
-/// One key holds one tunnel per (env, pool) across every subscription, so a
-/// device that already has that pool's tunnel cannot mint another one when it
-/// starts using a different subscription — a trial on a key that already has a
-/// paid subscription, a second key on the same phone. The tunnel is already the
-/// right one for the device (same key, same address, same pool), so only the
-/// owner changes: `peers.subscription_id/device_id` move, no node has anything
-/// to reconfigure, and the traffic from this point is booked to the
-/// subscription the device actually uses.
-///
-/// `Ok(None)` means "not ours to move" — a different physical device holds the
-/// key, the tunnel belongs to a share recipient, or the protocol differs — and
-/// the caller answers `key_taken` exactly as before.
-async fn hand_over_peer<N, C, S>(
+/// One AWG key is one tunnel per (env, pool, proto): a second subscription on
+/// the same device — a trial next to a paid one, a new purchase — must always
+/// connect, and the client itself cannot revoke the old tunnel. The old row is
+/// revoked in the database (reason `superseded`), dropped from memory and
+/// deleted on the nodes; the caller then creates a new row at the freed
+/// address.
+async fn supersede_peer<N, C, S>(
     memory: &MemSync<N, C, S>,
-    device: &DeviceRow,
+    old: &PeerRow,
     subscription_id: Uuid,
-    proto: PeerProto,
-    peer: &PeerRow,
-) -> Result<Option<PeerRow>, Box<dyn warp::Reply>>
+) -> Result<(), Box<dyn warp::Reply>>
 where
     N: NodeStorageOperations + Sync + Send + Clone + 'static,
     C: ConnectionApiOperations
@@ -1730,63 +1724,37 @@ where
         + PartialEq,
     S: SubscriptionOperations + Send + Sync + Clone + PartialEq + 'static,
 {
-    // A recipient's tunnel carries the link that minted it: moving it to
-    // another subscription would leave the link owning a row it cannot revoke.
-    // Another protocol in the same pool is a different tunnel, not this one.
-    if peer.share_token.is_some() || peer.proto != proto.tag() {
-        return Ok(None);
-    }
-
-    // The identity that matters is the physical device, not the key alone: a
-    // router keeps several keys, and `device_uid` survives a reinstall and a
-    // second subscription.
-    let holder_uid = {
-        let mem = memory.memory.read().await;
-        mem.peers_state
-            .devices
-            .get(&peer.device_id)
-            .map(|row| row.device_uid)
-    };
-    let holder_uid = match holder_uid {
-        Some(uid) => uid,
-        None => match memory.db.peers().device_by_id(peer.device_id).await {
-            Ok(Some(row)) => row.device_uid,
-            Ok(None) => return Ok(None),
-            Err(e) => return Err(db_error("device_by_id", e)),
-        },
-    };
-    if holder_uid != device.device_uid {
-        return Ok(None);
-    }
-
-    let moved = match memory
+    match memory
         .db
         .peers()
-        .rebind_peer(peer.id, device.id, subscription_id)
+        .revoke_peer(old.id, peers::REVOKE_SUPERSEDED)
         .await
     {
-        Ok(Some(row)) => row,
-        Ok(None) => return Ok(None),
-        Err(e) => return Err(db_error("rebind_peer", e)),
-    };
-
-    tracing::info!(
-        "peers: {} in {} handed over from subscription {} to {}",
-        moved.id,
-        moved.env,
-        peer.subscription_id,
-        subscription_id
-    );
-
-    // Memory follows the database, and the indexes move with the row: the
-    // previous subscription stops counting this tunnel in its caps and quota.
-    {
-        let mut mem = memory.memory.write().await;
-        mem.peers_state.peers.remove_live(peer.id);
-        mem.peers_state.peers.insert(moved.clone());
+        Ok(_) => {}
+        Err(e) => return Err(db_error("revoke_peer", e)),
     }
 
-    Ok(Some(moved))
+    // Memory follows the database: the old subscription stops counting this
+    // tunnel in its caps and quota, and the key/address are free again.
+    memory
+        .memory
+        .write()
+        .await
+        .peers_state
+        .peers
+        .remove_live(old.id);
+    publish_peer(memory, fcore::Action::Delete, old).await;
+
+    tracing::info!(
+        "peers: {} in {}:{} superseded by subscription {} (was {})",
+        old.id,
+        old.env,
+        old.pool.as_deref().unwrap_or("-"),
+        subscription_id,
+        old.subscription_id
+    );
+
+    Ok(())
 }
 
 /// POST /v1/peers
@@ -1941,7 +1909,7 @@ where
         let mem = memory.memory.read().await;
         mem.peers_state
             .peers
-            .live_by_key_in(&env, pool.as_deref(), &public_key)
+            .live_by_key_in(&env, pool.as_deref(), proto.as_str(), &public_key)
             .cloned()
     };
     match existing {
@@ -1962,27 +1930,12 @@ where
             );
         }
         Some(existing) => {
-            // A second subscription of the same physical device: the pool's
-            // tunnel is already the right one, so it moves to this
-            // subscription instead of being refused as a taken key.
-            match hand_over_peer(&memory, &device, subscription_id, proto, &existing).await {
-                Ok(Some(moved)) => {
-                    let cards = {
-                        let mem = memory.memory.read().await;
-                        pool_cards(&mem.nodes, &env, CardProto::Peer(proto), None)
-                    };
-                    return json_reply(
-                        200,
-                        "peer handed over",
-                        serde_json::json!({
-                            "peer": peer_view(&moved),
-                            "support_tag": device.support_tag,
-                            "pools": cards,
-                        }),
-                    );
-                }
-                Ok(None) => return refusal_reply(Refusal::KeyTaken),
-                Err(reply) => return reply,
+            // Same key, another subscription: the key holds one tunnel per
+            // (env, pool, proto), so the old one is revoked and this
+            // subscription gets a fresh peer below (its address is freed and
+            // the allocation reuses it). Never `key_taken`.
+            if let Err(reply) = supersede_peer(&memory, &existing, subscription_id).await {
+                return reply;
             }
         }
         None => {}
@@ -2438,7 +2391,6 @@ where
         let batch = Batch {
             state: &mem.peers_state,
             subscription_id: subscription_id,
-            device_uid: device.device_uid,
             device_key: &device.public_key,
             peer_key: &req.public_key,
             limits,
@@ -2452,6 +2404,31 @@ where
 
     let mut prepared: Vec<PreparedPeer> = Vec::new();
     for decision in decisions {
+        // `Supersede` runs before the create: the old tunnel of this key is
+        // revoked (DB, memory, nodes) and its address becomes the new peer's.
+        let decision = match decision {
+            Decision::Supersede { target, old } => {
+                if let Err(reply) = supersede_peer(&memory, &old, subscription_id).await {
+                    return reply;
+                }
+                match old
+                    .address
+                    .split('/')
+                    .next()
+                    .and_then(|addr| addr.parse::<Ipv4Addr>().ok())
+                {
+                    Some(address) => Decision::Create { target, address },
+                    None => {
+                        skipped.push(SkippedPool {
+                            card_id: target.card_id,
+                            reason: "db".to_string(),
+                        });
+                        continue;
+                    }
+                }
+            }
+            other => other,
+        };
         match decision {
             Decision::Skip { card_id, reason } => skipped.push(SkippedPool {
                 card_id,
@@ -2473,32 +2450,6 @@ where
                     peer_id: peer.id,
                     config: config.clone(),
                 });
-            }
-            Decision::HandOver { target, peer } => {
-                let Some(config) = card_by_id.get(&target.card_id) else {
-                    skipped.push(SkippedPool {
-                        card_id: target.card_id,
-                        reason: "card_missing".to_string(),
-                    });
-                    continue;
-                };
-                match hand_over_peer(&memory, &device, subscription_id, target.proto, &peer).await {
-                    Ok(Some(moved)) => prepared.push(PreparedPeer {
-                        card_id: target.card_id,
-                        pool: target.pool,
-                        proto: target.proto.as_str().to_string(),
-                        address: moved.address,
-                        peer_id: moved.id,
-                        config: config.clone(),
-                    }),
-                    // A revoke won the race, or another machine holds the key
-                    // after all: report the code the single create answers.
-                    Ok(None) => skipped.push(SkippedPool {
-                        card_id: target.card_id,
-                        reason: "key_taken".to_string(),
-                    }),
-                    Err(reply) => return reply,
-                }
             }
             Decision::Create { target, address } => {
                 let Some(config) = card_by_id.get(&target.card_id) else {
@@ -2606,6 +2557,8 @@ where
                     config: config.clone(),
                 });
             }
+            // Turned into `Create` before the match, never reaches here.
+            Decision::Supersede { .. } => unreachable!(),
         }
     }
 

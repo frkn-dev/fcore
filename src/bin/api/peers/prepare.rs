@@ -43,12 +43,14 @@ pub enum Decision {
         target: PoolTarget,
         peer: crate::postgres::peers::PeerRow,
     },
-    /// The same key is live in this pool under another subscription of the
-    /// same physical device: the handler hands that row over instead of
-    /// creating a second tunnel that the key cannot have.
-    HandOver {
+    /// The same key is live in this pool under another subscription: the
+    /// handler revokes that row and creates a fresh peer for this
+    /// subscription at the same address. The request is never refused with
+    /// `key_taken` — a paying customer with two subscriptions always gets a
+    /// tunnel.
+    Supersede {
         target: PoolTarget,
-        peer: crate::postgres::peers::PeerRow,
+        old: crate::postgres::peers::PeerRow,
     },
     Create {
         target: PoolTarget,
@@ -66,10 +68,6 @@ pub enum Decision {
 pub struct Batch<'a> {
     pub state: &'a PeersState,
     pub subscription_id: Uuid,
-    /// `device_uid` of the requesting device: the identity that decides
-    /// whether a tunnel held by another subscription can be handed over (same
-    /// physical machine) or is a genuine key collision (another machine).
-    pub device_uid: Uuid,
     /// X25519 key of the physical device (`devices.public_key`): the per-pool
     /// cap is counted by it, exactly like the single-create path.
     pub device_key: &'a str,
@@ -141,25 +139,44 @@ pub fn plan(
             continue;
         }
 
-        // Idempotency is per (env, pool, key) and comes BEFORE the caps: a
-        // retry of a batch that already filled a pool must hand the same peer
-        // back, not a `peers_limit` the single-create path also avoids.
-        if let Some(existing) =
-            batch
-                .state
-                .peers
-                .live_by_key_in(env, Some(&target.pool), batch.peer_key)
-        {
+        // Idempotency is per (env, pool, proto, key) and comes BEFORE the
+        // caps: a retry of a batch that already filled a pool must hand the
+        // same peer back, not a `peers_limit` the single-create path also
+        // avoids.
+        if let Some(existing) = batch.state.peers.live_by_key_in(
+            env,
+            Some(&target.pool),
+            target.proto.as_str(),
+            batch.peer_key,
+        ) {
             if existing.subscription_id == batch.subscription_id {
                 out.push(Decision::Existing {
                     target: target.clone(),
                     peer: existing.clone(),
                 });
-            } else if hand_over_allowed(batch, existing, target.proto) {
-                // The same physical device on another subscription: the tunnel
-                // is already the right one for this key and pool, it only
-                // changes owner. The device keeps the same number of tunnels
-                // per pool, so only the subscription's own cap can refuse it.
+            } else {
+                // Same key, another subscription: the old tunnel is revoked
+                // and this subscription gets a fresh peer at the same address.
+                // No refusal: a key is one physical tunnel, and the second
+                // paid subscription of that device must still connect.
+                let pool_key = (env.to_string(), target.pool.clone());
+                let old_counted = batch
+                    .state
+                    .devices
+                    .get(&existing.device_id)
+                    .is_some_and(|row| row.public_key == batch.device_key);
+                let live = batch
+                    .state
+                    .peers_of_device_key_in(batch.device_key, env, &target.pool)
+                    + added_in_pool.get(&pool_key).copied().unwrap_or(0)
+                    - if old_counted { 1 } else { 0 };
+                if let Err(refusal) = batch.limits.check_device_peers(live) {
+                    out.push(Decision::Skip {
+                        card_id: target.card_id.clone(),
+                        reason: refusal.code(),
+                    });
+                    continue;
+                }
                 if let Err(refusal) = batch.limits.check_subscription(base_sub + added_sub) {
                     out.push(Decision::Skip {
                         card_id: target.card_id.clone(),
@@ -168,14 +185,10 @@ pub fn plan(
                     continue;
                 }
                 added_sub += 1;
-                out.push(Decision::HandOver {
+                *added_in_pool.entry(pool_key).or_insert(0) += 1;
+                out.push(Decision::Supersede {
                     target: target.clone(),
-                    peer: existing.clone(),
-                });
-            } else {
-                out.push(Decision::Skip {
-                    card_id: target.card_id.clone(),
-                    reason: crate::peers::Refusal::KeyTaken.code(),
+                    old: existing.clone(),
                 });
             }
             continue;
@@ -268,19 +281,6 @@ pub fn plan(
 /// Whether a tunnel held by another subscription belongs to the same physical
 /// device and may simply change owner.
 ///
-/// The identity is `device_uid`, not the key alone: a router keeps several keys
-/// under one device, and two machines never share a uid. A recipient's tunnel
-/// carries its share link and stays where it is, and another protocol in the
-/// same pool is a different tunnel.
-fn hand_over_allowed(batch: &Batch<'_>, peer: &PeerRow, proto: PeerProto) -> bool {
-    peer.share_token.is_none()
-        && peer.proto == proto.tag()
-        && batch
-            .state
-            .devices
-            .get(&peer.device_id)
-            .is_some_and(|row| row.device_uid == batch.device_uid)
-}
 
 #[cfg(test)]
 mod tests {
@@ -426,7 +426,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -466,14 +465,14 @@ mod tests {
         assert_eq!(
             state
                 .peers
-                .live_by_key_in(&env(), Some("eu"), KEY)
+                .live_by_key_in(&env(), Some("eu"), "amnezia_peer", KEY)
                 .map(|p| p.address.clone()),
             Some("10.88.0.2/32".to_string())
         );
         assert_eq!(
             state
                 .peers
-                .live_by_key_in(&env(), Some("ru"), KEY)
+                .live_by_key_in(&env(), Some("ru"), "amnezia_peer", KEY)
                 .map(|p| p.address.clone()),
             Some("10.88.0.3/32".to_string())
         );
@@ -494,8 +493,7 @@ mod tests {
             &Batch {
                 state: &state,
                 subscription_id: sub,
-                device_uid: Uuid::nil(),
-                device_key: KEY,
+                    device_key: KEY,
                 peer_key: KEY,
                 limits: limits_here,
                 now: Utc::now(),
@@ -513,8 +511,7 @@ mod tests {
             &Batch {
                 state: &state,
                 subscription_id: sub,
-                device_uid: Uuid::nil(),
-                device_key: KEY,
+                    device_key: KEY,
                 peer_key: KEY,
                 limits: limits_here,
                 now: Utc::now(),
@@ -576,7 +573,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -621,7 +617,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -663,7 +658,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -711,7 +705,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -749,7 +742,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -802,7 +794,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(0, 0),
@@ -852,7 +843,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(0, 0),
@@ -894,7 +884,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: Uuid::nil(),
             device_key: KEY,
             peer_key: KEY,
             limits: limits(0, 0),
@@ -921,11 +910,11 @@ mod tests {
         }
     }
 
-    /// One key holds one tunnel per pool, so a second subscription of the same
-    /// machine cannot create one: the plan hands the existing row over, and
-    /// nothing new is allocated.
+    /// One key is one tunnel per (pool, proto): a second subscription of the
+    /// same machine does not get `key_taken` — the plan supersedes the old row
+    /// and the handler mints a fresh peer for the new subscription.
     #[test]
-    fn another_subscription_of_the_same_device_hands_the_tunnel_over() {
+    fn another_subscription_supersedes_the_existing_tunnel() {
         let uid = Uuid::from_u128(7);
         let old_sub = Uuid::new_v4();
         let sub = Uuid::new_v4();
@@ -943,7 +932,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: uid,
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -955,19 +943,19 @@ mod tests {
 
         let decisions = plan(&batch, &[grant(vec![Tag::AmneziaPeer])], &[target("eu")], &[]);
         match &decisions[0] {
-            Decision::HandOver { target, peer } => {
+            Decision::Supersede { target, old } => {
                 assert_eq!(target.pool, "eu");
-                assert_eq!(peer.subscription_id, old_sub);
-                assert_eq!(peer.address, "10.88.0.5/32");
+                assert_eq!(old.subscription_id, old_sub);
+                assert_eq!(old.address, "10.88.0.5/32");
             }
-            other => panic!("expected a hand-over, got {other:?}"),
+            other => panic!("expected a supersede, got {other:?}"),
         }
     }
 
-    /// A different machine holding the same key is a real collision: the pool
-    /// keeps answering `key_taken`, so the client is told the truth.
+    /// A different machine holding the same key also gets the fresh peer: the
+    /// old tunnel is revoked, never refused as `key_taken`.
     #[test]
-    fn another_device_keeps_the_key_taken_refusal() {
+    fn another_device_also_supersedes_the_existing_tunnel() {
         let uid = Uuid::from_u128(7);
         let old_sub = Uuid::new_v4();
         let sub = Uuid::new_v4();
@@ -987,7 +975,6 @@ mod tests {
         let batch = Batch {
             state: &state,
             subscription_id: sub,
-            device_uid: uid,
             device_key: KEY,
             peer_key: KEY,
             limits: limits(3, 0),
@@ -998,9 +985,9 @@ mod tests {
         };
 
         let decisions = plan(&batch, &[grant(vec![Tag::AmneziaPeer])], &[target("eu")], &[]);
-        assert!(matches!(
-            &decisions[0],
-            Decision::Skip { reason, .. } if *reason == "key_taken"
-        ));
+        match &decisions[0] {
+            Decision::Supersede { old, .. } => assert_eq!(old.subscription_id, old_sub),
+            other => panic!("expected a supersede, got {other:?}"),
+        }
     }
 }

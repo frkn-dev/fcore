@@ -566,6 +566,9 @@ pub const REVOKE_IDLE: &str = "idle";
 /// offline and missed the bulk delete). The reason recorded is the sweep's,
 /// not the original decision — the grant row keeps that.
 pub const REVOKE_GRANT_REVOKED: &str = "grant_revoked";
+/// `POST /v1/peers`: the same key was already live in this pool under another
+/// subscription and the old row was revoked to let this subscription connect.
+pub const REVOKE_SUPERSEDED: &str = "superseded";
 
 /// Is there room under the grant's traffic limit? `None` (or a non-positive
 /// limit) means the env is not metered at all.
