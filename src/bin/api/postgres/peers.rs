@@ -1214,6 +1214,35 @@ impl PgPeers {
             .collect())
     }
 
+    /// Records a bonus award once. `false` means this `award_id` was already
+    /// honoured, and the caller must not raise the grant again: payment-gw
+    /// retries its webhook, and a retried confirmation must not double the
+    /// quota. The primary key on `bonus_awards.award_id` is the only guard.
+    pub async fn insert_bonus_award(
+        &self,
+        award_id: &str,
+        subscription_id: Uuid,
+        env: &str,
+        bytes: i64,
+    ) -> Result<bool> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+
+        let row = client
+            .query_opt(
+                r#"
+                INSERT INTO bonus_awards (award_id, subscription_id, env, bytes)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (award_id) DO NOTHING
+                RETURNING 1
+                "#,
+                &[&award_id, &subscription_id, &env, &bytes],
+            )
+            .await?;
+
+        Ok(row.is_some())
+    }
+
     /// Per-shard load of a plan: `(env, used, limit)`.
     pub async fn capacity_for_plan(&self, plan: &str) -> Result<Vec<(String, i64, Option<i64>)>> {
         let mut manager = self.manager.lock().await;
