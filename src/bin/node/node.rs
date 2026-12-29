@@ -104,6 +104,7 @@ where
             awg_mobile_client,
             #[cfg(feature = "amnezia-wg")]
             awg_peers_client,
+            #[cfg(feature = "amnezia-wg")]
             awg_peers31_client,
             #[cfg(feature = "wireguard")]
             wg_peers_client,
@@ -462,6 +463,7 @@ pub async fn run(settings: ServiceSettings, peers_resync: bool) -> Result<()> {
         awg_mobile_client.clone(),
         #[cfg(feature = "amnezia-wg")]
         awg_peers_client.clone(),
+        #[cfg(feature = "amnezia-wg")]
         awg_peers31_client.clone(),
         #[cfg(feature = "wireguard")]
         wg_peers_client.clone(),
