@@ -24,6 +24,19 @@
 
 ## Активные
 
+### deepseek-v4.1-flash-fast · коммит дерева: version ноды, geo static CIDR, алерты — 29.12 13:17
+- зачем: владелец попросил «все коммиты были, ничего не выкидывать» — дерево держало три
+  незакоммиченные фичи от разных сессий.
+- файлы: `src/bin/node/http.rs`, `src/bin/api/http/{routes,request}.rs`,
+  `src/bin/api/http/handlers/{private,amnezia,catalog,connection,node,peers}.rs`,
+  `src/bin/api/postgres/node.rs`, `src/memory/node.rs`, `deploy/migrations/0041_node_version.sql`,
+  `docs/private-nodes.md`, `deploy/geo/*`, `src/bin/api/alerts.rs`, `src/bin/api/api-example.toml`.
+- что коммичу: (1) нода сообщает сборку `fcore::VERSION` → `nodes.version`, `needs_update` в
+  `/private/nodes[_stats]`, публичный `GET /v1/version` с CORS; (2) geo-зона принимает
+  `--static-cidr` — операторские блоки провайдеров поверх DNS-прохода; (3) алерты показывают
+  реальный простой вместо времени стабильности. Только форматирование в тестовых литералах моё.
+- деплой не делаю: сборка и выкатка api — отдельным запросом.
+
 ### deepseek-v4.1 · триал в ЛК: пилюля «Триал», 0/2 ГБ, кнопки «Купить» — 24.12 07:03 → 08:25, ГОТОВО, выкачено
 - файлы: `src/http/response.rs` (`trial`, `trial_limit_bytes` в `SubscriptionResponse`),
   `src/bin/api/plans.rs` (`trial_totals(grants, now)` + тест), `src/bin/api/http/handlers/subscription.rs`
