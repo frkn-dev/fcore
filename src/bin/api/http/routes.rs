@@ -395,6 +395,12 @@ where
             }))
             .and_then(subscription_link_handler);
 
+        let get_version_route = warp::get()
+            .and(warp::path("v1"))
+            .and(warp::path("version"))
+            .and(warp::path::end())
+            .and_then(public_version_handler);
+
         let get_catalog_version_route = warp::get()
             .and(warp::path("v1"))
             .and(warp::path("catalog"))
@@ -2378,6 +2384,7 @@ where
         let routes = get_healthcheck_route
             // Subscription
             .or(get_subscription_route)
+            .or(get_version_route)
             .or(get_catalog_version_route)
             .or(get_share_feed_route)
             .or(get_subscription_info_route)

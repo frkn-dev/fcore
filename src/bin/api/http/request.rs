@@ -253,6 +253,11 @@ pub struct NodeRequest {
     /// stored `nodes.bench_url`; an explicit value overwrites it.
     #[serde(default)]
     pub bench_url: Option<String>,
+    /// Build of the node binary (`v0.7.123`), reported by the node at
+    /// registration. Old node binaries omit it → stored as NULL and the
+    /// cabinet shows «требует обновления».
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 impl NodeRequest {
@@ -417,6 +422,12 @@ impl NodeRequest {
             // Absent stays None here; the upsert COALESCEs it so a node without
             // the field never wipes a value stored another way.
             bench_url: normalize_bench_url(self.bench_url.clone()),
+            // Reported node build; trimmed, empty means unknown.
+            version: self
+                .version
+                .as_ref()
+                .map(|v| v.trim().trim_start_matches('v').to_string())
+                .filter(|v| !v.is_empty()),
         }
     }
 }

@@ -19,10 +19,10 @@ use super::pg::PgClientManager;
 /// constant so the COALESCE semantics below are testable without a database.
 const NODE_UPSERT_SQL: &str = "
         INSERT INTO nodes (
-            id, uuid, env, hostname, address, status, created_at, modified_at, label, interface, cores, max_bandwidth_bps, country, node_type, cluster, node_ips, pool, pool_translation, pool_country_code, pool_country_name, node_weights, bench_url, endpoints, endpoints_legacy
+            id, uuid, env, hostname, address, status, created_at, modified_at, label, interface, cores, max_bandwidth_bps, country, node_type, cluster, node_ips, pool, pool_translation, pool_country_code, pool_country_name, node_weights, bench_url, endpoints, endpoints_legacy, version
         )
         VALUES (
-            $1, $2, $3, $4, $5, $6::node_status, $7, $8, $9, $10, $11, $12, $13, $14::node_type, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
+            $1, $2, $3, $4, $5, $6::node_status, $7, $8, $9, $10, $11, $12, $13, $14::node_type, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25
         )
         ON CONFLICT (id) DO UPDATE SET
             uuid = EXCLUDED.uuid,
@@ -54,7 +54,10 @@ const NODE_UPSERT_SQL: &str = "
             -- legacy flag must survive its re-registration (COALESCE), and an
             -- explicit list replaces both.
             endpoints = COALESCE(EXCLUDED.endpoints, nodes.endpoints),
-            endpoints_legacy = EXCLUDED.endpoints_legacy
+            endpoints_legacy = EXCLUDED.endpoints_legacy,
+            -- Reported node build: an old binary sends none, so NULL honestly
+            -- means «unknown/update required» rather than keeping a stale one.
+            version = EXCLUDED.version
     ";
 
 pub struct PgNode {
@@ -91,6 +94,8 @@ impl PgNode {
                  ALTER TABLE nodes ADD COLUMN IF NOT EXISTS bench_url TEXT;
                  ALTER TABLE nodes ADD COLUMN IF NOT EXISTS pool_country_code TEXT;
                  ALTER TABLE nodes ADD COLUMN IF NOT EXISTS pool_country_name TEXT;
+                 -- Node build reported at registration (NULL for old builds).
+                 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS version TEXT;
                  -- Single endpoint shape (`[[node.endpoints]]`): list of
                  -- {ip, port?, weight, label?}. Additive and self-healing, so
                  -- an api that starts before the column exists still serves.
@@ -184,6 +189,7 @@ impl PgNode {
                 &node.bench_url,
                 &endpoints,
                 &node.endpoints_legacy,
+                &node.version,
             ],
         )
         .await?;
@@ -420,6 +426,7 @@ impl PgNode {
                       n.bench_url,
                       n.endpoints,
                       n.endpoints_legacy,
+                      n.version,
 
                       i.id AS inbound_id,
                       i.tag,
@@ -473,6 +480,7 @@ impl PgNode {
             let cluster: Option<String> = row.get("cluster");
             let pool: Option<String> = row.get("pool");
             let bench_url: Option<String> = row.get("bench_url");
+            let version: Option<String> = row.get("version");
             let node_weights: BTreeMap<String, i32> = row
                 .get::<_, Option<serde_json::Value>>("node_weights")
                 .and_then(|v| serde_json::from_value(v).ok())
@@ -599,6 +607,7 @@ impl PgNode {
                     pool_country_code: pool_country_code.clone(),
                     pool_country_name: pool_country_name.clone(),
                     bench_url: bench_url.clone(),
+                    version: version.clone(),
                 });
 
                 if let Some(_inbound_id) = inbound_id {

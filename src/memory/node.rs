@@ -323,6 +323,11 @@ pub struct Node {
     /// hostname. Exposed as `speedtest_url` in the public `/status`.
     #[serde(default)]
     pub bench_url: Option<String>,
+    /// Build of the node binary that registered (`v0.7.123`), reported by the
+    /// node itself. `None` when an old node build sends no version: the
+    /// cabinet treats that as «требует обновления» rather than guessing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Default weight of an entry address: a regular node. Lower = smaller share of
@@ -576,6 +581,7 @@ impl Node {
             pool_country_name: settings.pool_country_name,
             node_weights: settings.node_weights.unwrap_or_default(),
             bench_url: settings.bench_url,
+            version: Some(crate::VERSION.to_string()),
         }
     }
 

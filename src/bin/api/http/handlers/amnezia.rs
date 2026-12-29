@@ -2763,6 +2763,7 @@ mod tests {
             pool_country_name: None,
             node_weights: BTreeMap::new(),
             bench_url: None,
+            version: None,
         }
     }
 
@@ -3369,6 +3370,7 @@ mod tests {
             pool_country_name: None,
             node_weights: BTreeMap::new(),
             bench_url: None,
+            version: None,
         };
         let rev = config_rev(&node, Tag::Wireguard, &[]).unwrap();
         assert_eq!(
@@ -3653,6 +3655,7 @@ mod tests {
                 pool_country_name: None,
                 node_weights: BTreeMap::new(),
                 bench_url: None,
+                version: None,
             }
         }
 
@@ -3787,6 +3790,7 @@ mod tests {
                 pool_country_name: None,
                 node_weights: BTreeMap::new(),
                 bench_url: None,
+                version: None,
             }
         }
 

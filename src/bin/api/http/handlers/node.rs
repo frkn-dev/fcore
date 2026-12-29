@@ -766,6 +766,7 @@ mod tests {
             pool_country_name: None,
             node_weights: BTreeMap::new(),
             bench_url: None,
+            version: None,
         }
     }
 

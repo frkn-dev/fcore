@@ -4801,6 +4801,7 @@ mod tests {
             pool_country_name: Some("Germany".to_string()),
             node_weights: BTreeMap::new(),
             bench_url: None,
+            version: None,
         }
     }
 

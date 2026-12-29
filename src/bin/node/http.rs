@@ -75,6 +75,10 @@ pub struct NodeRequest {
     /// builds ignore the unknown field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bench_url: Option<String>,
+    /// Build of this node binary (`fcore::VERSION`), sent at registration so
+    /// the api can store it and the cabinet can show «требует обновления».
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[async_trait]
@@ -144,6 +148,7 @@ where
             pool_country_name: node.pool_country_name.clone(),
             node_weights: node.node_weights.clone(),
             bench_url: node.bench_url.clone(),
+            version: Some(fcore::VERSION.to_string()),
         };
 
         let res = HttpClient::new()
@@ -239,6 +244,7 @@ mod tests {
             pool_country_name: None,
             node_weights: Default::default(),
             bench_url: bench_url.map(str::to_string),
+            version: Some("0.0.0-test".to_string()),
         }
     }
 
