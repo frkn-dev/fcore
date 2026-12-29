@@ -179,6 +179,38 @@ impl PgInstallToken {
         Ok(row.and_then(Self::map_row))
     }
 
+    /// The newest still-usable token of an account, if there is one.
+    ///
+    /// Minting is meant to be idempotent: the cabinet is opened from several
+    /// browsers and devices, and handing out a fresh token on every open burns
+    /// the three-token budget while the first command was never used.
+    pub async fn find_live_for_subscription(
+        &self,
+        subscription_id: &uuid::Uuid,
+    ) -> Result<Option<InstallTokenRow>> {
+        let mut manager = self.manager.lock().await;
+        let client = manager.get_client().await?;
+        let now = Utc::now();
+
+        let row = client
+            .query_opt(
+                r#"
+                SELECT token, subscription_id, scope_env, created_at, expires_at, used_at, revoked_at
+                FROM install_tokens
+                WHERE subscription_id = $1
+                  AND used_at IS NULL
+                  AND revoked_at IS NULL
+                  AND expires_at > $2
+                ORDER BY created_at DESC
+                LIMIT 1
+                "#,
+                &[subscription_id, &now],
+            )
+            .await?;
+
+        Ok(row.and_then(Self::map_row))
+    }
+
     pub async fn mark_used(&self, token: &str) -> Result<bool> {
         let mut manager = self.manager.lock().await;
         let client = manager.get_client().await?;

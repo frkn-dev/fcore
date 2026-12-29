@@ -1125,6 +1125,52 @@ where
         }
     }
 
+    // Minting is idempotent: if the account already holds a live, unused
+    // command, that one is handed back. Re-opening the cabinet from a second
+    // browser or phone used to burn the three-token budget and then answer 429
+    // to a user who never ran a single installer.
+    if let Ok(Some(existing)) = memory
+        .db
+        .install_token()
+        .find_live_for_subscription(&req.subscription_id)
+        .await
+    {
+        let Some(env_block) = ensure_env_block(
+            &memory,
+            &existing.scope_env,
+            auto_pool.as_ref(),
+            auto_prefix,
+        )
+        .await
+        else {
+            return Ok(
+                http::internal_error("install token: no address block for the shard")
+                    .into_response(),
+            );
+        };
+
+        return Ok(warp::reply::with_status(
+            warp::reply::json(&ResponseMessage {
+                status: StatusCode::OK.as_u16(),
+                message: "Ok".to_string(),
+                response: Some(InstallTokenResponse {
+                    token: existing.token.clone(),
+                    scope_env: existing.scope_env.to_string(),
+                    env_block,
+                    node_version: node_version(),
+                    expires_at: existing.expires_at,
+                    install_hint: format!(
+                        "curl -fsSL {}/install | bash -s -- --token {}",
+                        base_url.trim_end_matches('/'),
+                        existing.token
+                    ),
+                }),
+            }),
+            StatusCode::OK,
+        )
+        .into_response());
+    }
+
     let token = format!("inst_{}", Uuid::new_v4().simple());
 
     // The block is part of the token, not a script constant: the installer
