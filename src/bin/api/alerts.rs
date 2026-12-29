@@ -701,6 +701,13 @@ impl AlertsEngine {
         }
 
         // Heartbeat свежий.
+        // Молчание закончилось: длину простоя считаем ДО сброса отметки, иначе
+        // в письме о возврате окажется время стабильности (grace), а не то,
+        // сколько машина реально лежала.
+        let downtime = track
+            .offline_since
+            .map(|t| now.duration_since(t).as_secs() as i64)
+            .unwrap_or(0);
         track.offline_since = None;
         if !track.alerted {
             return Decision::Idle;
@@ -720,7 +727,7 @@ impl AlertsEngine {
             node_id,
             hostname: hostname.to_string(),
             env: env.to_string(),
-            duration_sec: stable_for as i64,
+            duration_sec: downtime.max(stable_for as i64),
             detail: None,
         }
     }
@@ -1720,15 +1727,18 @@ pub fn format_message_full(
     };
     match kind {
         AlertKind::NodeOffline => format!(
-            "{ips}🔴 Нода офлайн\n{hostname} ({env})\nмолчит: {human}\nвремя: {}",
+            "{ips}🔴 Нода офлайн\n{hostname} ({env})\nмолчит: {human}\n\
+             что значит: карточки/слоты на этой машине клиентам недоступны\nвремя: {}",
             Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
         ),
         AlertKind::NodeRecovered => format!(
-            "{ips}🟢 Нода вернулась\n{hostname} ({env})\nстабильна: {human}\nвремя: {}",
+            "{ips}🟢 Нода снова онлайн\n{hostname} ({env})\nпростой: {human}\n\
+             что значит: слоты на машине снова доступны\nвремя: {}",
             Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
         ),
         AlertKind::NodeOfflineLong => format!(
-            "{ips}🚨 Нода лежит больше часа\n{hostname} ({env})\nмолчит: {human}\nвремя: {}",
+            "{ips}🚨 Нода лежит больше часа\n{hostname} ({env})\nмолчит: {human}\n\
+             что значит: слоты на машине недоступны, клиенты не подключаются\nвремя: {}",
             Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
         ),
         AlertKind::NodeDiskHigh => format!(
@@ -2405,7 +2415,7 @@ mod tests {
             None,
         );
         assert!(
-            text.starts_with("164.215.97.99, 185.224.208.199\n🟢 Нода вернулась\n"),
+            text.starts_with("164.215.97.99, 185.224.208.199\n🟢 Нода снова онлайн\n"),
             "IP must be the first line: {text}"
         );
         assert!(text.contains("vdska (personal)"));
