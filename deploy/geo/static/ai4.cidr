@@ -1,0 +1,19 @@
+# Provider blocks for the `ai4` zone (RU nodes: AI traffic -> US exit).
+#
+# Why this file exists: `update-ai4-zone.py` resolves the domain list and
+# publishes /32s, so an AI service whose A answer rotates falls out of the set,
+# egresses from the Russian exit and is refused there ("not available in your
+# country", Cloudflare 403). These are the publisher-owned ranges behind the
+# services we route.
+#
+# Deliberately NOT here: 74.125.0.0/16 and 173.194.0.0/16 (YouTube video CDN).
+# Routing the whole video CDN through the US exit moves pool bandwidth without
+# fixing a block — that is a capacity decision, not a coverage bug.
+
+# Google Front End / Gemini / AI Studio (gemini.google.com, aistudio.google.com)
+142.251.0.0/16
+108.177.0.0/16
+216.239.32.0/19
+
+# Anthropic (api.anthropic.com, claude.ai) — own ASN, not Cloudflare
+160.79.104.0/23

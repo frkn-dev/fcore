@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=oneshot
 # The domain list is config (installed from the env repo, read-only here); the
 # zone is output and lives next to ru.zone, where the api reads it.
-ExecStart=/usr/local/lib/frkn/geo/update-ai4-zone.py --domains /etc/frkn/geo/domains/ai.txt
+ExecStart=/usr/local/lib/frkn/geo/update-ai4-zone.py --domains /etc/frkn/geo/domains/ai.txt --static-cidr /etc/frkn/geo/static/ai4.cidr --static-cidr /etc/frkn/geo/static/cloudflare.cidr
 Environment=GEO_DIR=/var/lib/frkn/geo
 # Up to 48 hosts x 2 resolvers + up to a few hundred TLS probes; normally well
 # under a minute, this only bounds a network that hangs.

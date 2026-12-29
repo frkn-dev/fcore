@@ -412,6 +412,43 @@ def zone_cidrs(ips: set[str]) -> list[str]:
     return [f"{ip}/32" for ip in sort_ips(ips)]
 
 
+def load_static_cidrs(paths: list[Path]) -> list[str]:
+    """Operator-owned provider blocks merged into the published zone.
+
+    The DNS pass yields one /32 per resolved host, which cannot cover anycast
+    and CDN space: a service whose A answer rotates lands outside the set, goes
+    direct from a Russian exit and is blocked there by SNI (Instagram, the
+    OpenAI API, Twitter's media hosts). Whole provider ranges are therefore
+    maintained by hand and are never verified — they are ranges, not hosts.
+    """
+    networks: dict[ipaddress.IPv4Network, None] = {}
+    for path in paths:
+        if not path.is_file():
+            raise SystemExit(f"{path}: static CIDR file does not exist")
+        for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if ":" in line:
+                raise SystemExit(f"{path}:{lineno}: this zone routes IPv4 only: {raw!r}")
+            try:
+                net = ipaddress.IPv4Network(line, strict=False)
+            except ValueError:
+                raise SystemExit(f"{path}:{lineno}: not a CIDR: {raw!r}") from None
+            networks[net] = None
+    return [str(net) for net in sorted(networks, key=lambda n: (n.network_address, n.prefixlen))]
+
+
+def merge_cidrs(dynamic: list[str], static: list[str]) -> list[str]:
+    """Resolved /32s plus the hand-kept blocks, deduplicated and stably sorted.
+
+    Stable order keeps the sha256 (and the api's 304) equal for identical sets.
+    """
+    nets = {ipaddress.IPv4Network(cidr) for cidr in dynamic}
+    nets |= {ipaddress.IPv4Network(cidr) for cidr in static}
+    return [str(net) for net in sorted(nets, key=lambda n: (n.network_address, n.prefixlen))]
+
+
 def atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -458,6 +495,14 @@ def main() -> int:
     )
     parser.add_argument("--min-ratio", type=int, default=DEFAULT_MIN_RATIO_PCT)
     parser.add_argument("--min-fresh", type=int, default=DEFAULT_MIN_FRESH_PCT)
+    parser.add_argument(
+        "--static-cidr",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="provider CIDR blocks merged into the zone as-is (repeatable, unverified)",
+    )
     parser.add_argument(
         "--extra-ca",
         type=Path,
@@ -619,6 +664,8 @@ def main() -> int:
 
     all_ips = {ip for ips in zones.values() for ip in ips}
     cidrs = zone_cidrs(all_ips)
+    static_cidrs = load_static_cidrs(args.static_cidr)
+    merged = merge_cidrs(cidrs, static_cidrs)
     total_domains = len(entries)
     stale_share = len(stale) * 100 // max(total_domains, 1)
     fresh_share = fresh_domains * 100 // max(total_domains, 1)
@@ -644,18 +691,18 @@ def main() -> int:
             "— the checker or the network is broken; keeping the previous zone"
         )
         return 4
-    if not args.force and previous_total and len(cidrs) * 100 < previous_total * args.min_ratio:
+    if not args.force and previous_total and len(merged) * 100 < previous_total * args.min_ratio:
         log(
-            f"{len(cidrs)} CIDRs is below {args.min_ratio}% of the previous {previous_total} "
+            f"{len(merged)} CIDRs is below {args.min_ratio}% of the previous {previous_total} "
             "— refusing to publish"
         )
         return 3
 
-    content = ("\n".join(cidrs) + "\n").encode()
+    content = ("\n".join(merged) + "\n").encode()
     summary = (
         f"{total_domains} domains, {len(hosts)} hosts, {total_candidates} candidate IPs, "
-        f"{len(all_ips)} verified/kept, {len(stale)} stale domains, {len(cidrs)} CIDRs "
-        f"(previous {previous_total})"
+        f"{len(all_ips)} verified/kept, {len(stale)} stale domains, "
+        f"{len(merged)} CIDRs ({len(static_cidrs)} static, previous {previous_total})"
     )
 
     if args.dry_run:
@@ -672,7 +719,7 @@ def main() -> int:
     atomic_write(sha_path, f"{digest}  {args.zone_name}\n".encode())
     # Size of the published generation for operators and for the node-side
     # ratio guard's bookkeeping (`ai4.count` / `aicn4.count`).
-    atomic_write(count_path, f"{len(cidrs)}\n".encode())
+    atomic_write(count_path, f"{len(merged)}\n".encode())
 
     state = {
         "group": args.group,
@@ -680,7 +727,8 @@ def main() -> int:
         "zone": args.zone_name,
         "zones": {entry: zones.get(entry, []) for entry in entries},
         "stale": stale,
-        "cidr_count": len(cidrs),
+        "cidr_count": len(merged),
+        "static_cidr_count": len(static_cidrs),
         "resolvers": resolvers,
         "elapsed_s": round(time.time() - started, 1),
     }
