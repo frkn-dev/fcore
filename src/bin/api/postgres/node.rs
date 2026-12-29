@@ -94,8 +94,6 @@ impl PgNode {
                  ALTER TABLE nodes ADD COLUMN IF NOT EXISTS bench_url TEXT;
                  ALTER TABLE nodes ADD COLUMN IF NOT EXISTS pool_country_code TEXT;
                  ALTER TABLE nodes ADD COLUMN IF NOT EXISTS pool_country_name TEXT;
-                 -- Node build reported at registration (NULL for old builds).
-                 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS version TEXT;
                  -- Single endpoint shape (`[[node.endpoints]]`): list of
                  -- {ip, port?, weight, label?}. Additive and self-healing, so
                  -- an api that starts before the column exists still serves.
