@@ -708,6 +708,7 @@ mod tests {
             pool_country_name: None,
             node_weights: BTreeMap::new(),
             bench_url: None,
+            version: None,
         };
 
         let response = node.as_node_response();
@@ -754,6 +755,7 @@ mod tests {
             pool_country_name: None,
             node_weights: BTreeMap::new(),
             bench_url: None,
+            version: None,
         }
     }
 
