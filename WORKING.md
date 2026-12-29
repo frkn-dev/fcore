@@ -24,6 +24,20 @@
 
 ## Активные
 
+### deepseek-v4.1-flash-fast · ЭКСКЛЮЗИВ: выкатка api 0.7.138 + бандл fnode — 29.12 15:20, сделано
+- Прод жив: `/healthcheck` → `Ok (v0.7.138)`, `GET /v1/version` → `{api:0.7.138, node:v0.7.138}` на
+  `api.frkn.app` / `api.frkn.org` / `api.fuckrkn1.xyz`. Бинарь sha `4689fdb905bd9cf0…` (21 995 472 Б),
+  бэкап `/opt/api/api.bak-0.7.137-20261229-144629`. Миграция `0041_node_version.sql` применена
+  (`deploy/migrate.sh`; колонка `nodes.version` уже существовала).
+- Ветка релиза `release/0.7.138` = живой `0.7.137` (76a3277) + 8 черри-пиков из этой ветки; **не
+  пушить и не мержить в `feature/peers` без сверки** — дерево `feature/peers` на 19 коммитов позади прода.
+- Бандл ноды `v0.7.138`: `node-x86_64`, sha `fea4e0c803898551…` (15 250 840 Б, glibc ≤ 2.30),
+  лежит в `/opt/frkn.app/install-node/v0.7.138/` (frkn.app) и `/opt/frkn.org/install-node/v0.7.138/`
+  (frkn.org + fuckrkn1.xyz) — все три отдают 200/15250840.
+- Тестовая нода `adn-99999-nl01` обновлена: `/private/nodes`/БД показывают `version = 0.7.138`,
+  статус `online`. Парк (20 нод) **не раскатан**.
+- Остаток: раскатка парка, `aarch64`-бандла нет (у 0.7.124 её тоже не было), Dopamine 4.8.14.252.
+
 ### deepseek-v4.1 · триал в ЛК: пилюля «Триал», 0/2 ГБ, кнопки «Купить» — 24.12 07:03 → 08:25, ГОТОВО, выкачено
 - файлы: `src/http/response.rs` (`trial`, `trial_limit_bytes` в `SubscriptionResponse`),
   `src/bin/api/plans.rs` (`trial_totals(grants, now)` + тест), `src/bin/api/http/handlers/subscription.rs`
