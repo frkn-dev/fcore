@@ -763,9 +763,10 @@ mod tests {
             })
             .max()
             .unwrap_or(0);
+        let column_count = columns.split(',').filter(|c| !c.trim().is_empty()).count();
         assert_eq!(
-            max_param, 24,
-            "endpoints/endpoints_legacy bind $23/$24; upsert takes 24 parameters"
+            max_param, column_count,
+            "every INSERT column needs its own bind parameter: {column_count} columns, ${max_param} is the highest"
         );
     }
 
