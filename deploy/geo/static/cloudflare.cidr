@@ -1,0 +1,21 @@
+# Cloudflare anycast blocks used by the AI/social hosts we route.
+#
+# `api.openai.com` answers from 162.159.x and 172.66.x, `chatgpt.com` and
+# `abs.twimg.com` from 104.18.x and 172.64.x. A /32 snapshot of any of them is
+# useless: Cloudflare hands out a different address per resolver and per day, so
+# the uncovered answer went direct from the Russian exit and came back 403/000.
+#
+# Side effect, deliberate and worth watching: these three blocks are a large
+# part of the public web, so from a RU node such sites egress through the US
+# exit (mark 0x3) instead of direct. Narrow them only with a replacement in
+# place, otherwise OpenAI/Twitter media start flapping again.
+#
+# Source: https://www.cloudflare.com/ips-v4 (subset actually observed serving
+# our targets, 2026-12-28).
+
+162.158.0.0/15
+172.64.0.0/13
+104.16.0.0/13
+# `chatgpt.com` also answers from this Cloudflare anycast range, which RIPE
+# still attributes to Lumen's 8.0.0.0/8 — saw it on a RU node at 2026-12-28.
+8.6.112.0/24

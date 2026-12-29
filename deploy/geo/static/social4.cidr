@@ -1,0 +1,30 @@
+# Provider blocks for the `social4` zone (RU nodes: social traffic -> US exit).
+#
+# Why this file exists: the hourly DNS pass turns each domain into /32s, and a
+# /32 snapshot cannot cover anycast/CDN space. Instagram answers from
+# 157.240.205.x and 31.13.72.x today; when the answer rotated outside the
+# snapshot the traffic went direct from the Russian exit and was dropped by SNI
+# (`curl` = 000 with TCP :443 open). These are Meta's published ranges.
+#
+# Verified by hand (2026-12-28) against `whois`/AS32934. Never verified by the
+# zone checker: these are ranges, not hosts.
+
+# Instagram / Facebook / WhatsApp
+157.240.0.0/16
+31.13.0.0/16
+179.60.192.0/22
+185.60.216.0/22
+45.64.40.0/22
+163.70.128.0/17
+129.134.0.0/16
+102.132.96.0/20
+66.220.144.0/20
+69.63.176.0/20
+69.171.224.0/19
+57.144.0.0/14
+57.141.24.0/24
+
+# Twitter / X own ranges (api.x.com and the media hosts sit on Cloudflare,
+# which is covered by cloudflare.cidr in the ai4 zone; same exit, mark 0x3)
+199.16.156.0/22
+199.59.148.0/22
