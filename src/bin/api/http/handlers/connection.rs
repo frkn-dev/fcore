@@ -1652,6 +1652,7 @@ mod tests {
             pool_country_name: None,
             node_weights: std::collections::BTreeMap::new(),
             bench_url: None,
+            version: None,
         }
     }
 

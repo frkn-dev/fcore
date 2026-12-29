@@ -110,6 +110,12 @@ pub struct PrivateNodeResponse {
     pub status: NodeStatus,
     pub env: String,
     pub inbounds: Vec<String>,
+    /// Build the node reported at registration (`v0.7.123`), or `null` when an
+    /// old node build sent none.
+    pub version: Option<String>,
+    /// `true` when the node is older than the build this api ships with (or
+    /// reported no version at all): the cabinet shows «требует обновления».
+    pub needs_update: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +154,9 @@ pub struct PrivateStateResponse {
     pub own_nodes_limit: i64,
     pub servers: LimitUsage,
     pub users: LimitUsage,
+    /// Node build this api currently ships (`v0.7.123`): the cabinet shows it
+    /// as the selfhosted feature version and asks nodes below it to update.
+    pub required_node_version: String,
 }
 
 /// Payload of a 409 rejection: a machine-readable `code`
@@ -687,6 +696,63 @@ pub(crate) fn install_token_denial(
 /// of pinning a tag that drifts away from the api every release.
 pub(crate) fn node_version() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Parsed numeric parts of `v0.7.123` / `0.7.123`. A suffix after digits is
+/// ignored (`0.7.123-rc1`); anything with no digits at all is `None`.
+fn version_parts(raw: &str) -> Option<Vec<u64>> {
+    let cleaned = raw.trim().trim_start_matches('v');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for piece in cleaned.split('.') {
+        let digits: String = piece.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        parts.push(digits.parse::<u64>().ok()?);
+    }
+    Some(parts)
+}
+
+/// Whether a node build is older than the build the api ships with. No
+/// reported version (old node binary) counts as older: the cabinet must ask to
+/// update rather than assume the node is current.
+pub(crate) fn node_needs_update(reported: Option<&str>) -> bool {
+    let Some(required) = version_parts(&node_version()) else {
+        return false;
+    };
+    let Some(actual) = reported.and_then(version_parts) else {
+        return true;
+    };
+    let len = required.len().max(actual.len());
+    for i in 0..len {
+        let have = actual.get(i).copied().unwrap_or(0);
+        let want = required.get(i).copied().unwrap_or(0);
+        if have != want {
+            return have < want;
+        }
+    }
+    false
+}
+
+/// Response of `GET /v1/version`: public, used by the /selfhosted page to show
+/// the node build the api currently ships and ask old nodes to update.
+pub async fn public_version_handler() -> Result<impl warp::Reply, warp::Rejection> {
+    let response = ResponseMessage {
+        status: StatusCode::OK.as_u16(),
+        message: "Version".to_string(),
+        response: Some(serde_json::json!({
+            "api": env!("CARGO_PKG_VERSION"),
+            "node": node_version(),
+        })),
+    };
+    let json = warp::reply::json(&response);
+    Ok(warp::reply::with_status(
+        warp::reply::with_header(json, "Access-Control-Allow-Origin", "*"),
+        StatusCode::OK,
+    ))
 }
 
 /// The address block of one shard, allocated on first use.
@@ -1473,6 +1539,7 @@ where
         .into_iter()
         .map(|n| {
             let res = n.as_node_response();
+            let reported = n.version.as_deref();
             PrivateNodeResponse {
                 uuid: res.uuid,
                 hostname: res.hostname,
@@ -1482,6 +1549,8 @@ where
                 status: res.status,
                 env: res.env,
                 inbounds: res.inbounds.iter().map(|i| i.tag.to_string()).collect(),
+                version: reported.map(|v| format!("v{v}")),
+                needs_update: node_needs_update(reported),
             }
         })
         .collect();
@@ -1692,6 +1761,7 @@ where
             .map(|n| {
                 let res = n.as_node_response();
                 let node_id = res.uuid;
+                let reported = n.version.as_deref();
                 PrivateNodeStats {
                     node: PrivateNodeResponse {
                         uuid: res.uuid,
@@ -1702,6 +1772,8 @@ where
                         status: res.status,
                         env: res.env,
                         inbounds: res.inbounds.iter().map(|i| i.tag.to_string()).collect(),
+                        version: reported.map(|v| format!("v{v}")),
+                        needs_update: node_needs_update(reported),
                     },
                     metrics: snapshot(&metrics, &node_id),
                     traffic: inbound_totals(&metrics, &node_id),
@@ -1907,6 +1979,7 @@ where
                 own_nodes_limit,
                 servers,
                 users,
+                required_node_version: node_version(),
             }),
         }),
         StatusCode::OK,
@@ -2928,5 +3001,18 @@ mod tests {
         assert_eq!(totals.uplink, 1_500);
         assert_eq!(totals.downlink, 2_700);
         assert_eq!(totals.connections, 5);
+    }
+
+    #[test]
+    fn node_needs_update_compares_builds_and_treats_missing_as_old() {
+        let required = node_version();
+        let req_no_v = required.trim_start_matches('v');
+        assert!(!node_needs_update(Some(req_no_v)));
+        assert!(!node_needs_update(Some(&required)));
+        assert!(node_needs_update(None));
+        assert!(node_needs_update(Some("")));
+        assert!(node_needs_update(Some("0.0.1")));
+        assert!(!node_needs_update(Some("99.0.0")));
+        assert!(node_needs_update(Some("v0.0.1")));
     }
 }

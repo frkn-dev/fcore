@@ -211,3 +211,26 @@ shows personal nodes only when the owner opted the node into the main feed
 - per-user traffic quotas (a user's traffic is accounted, but not capped
   separately from the account)
 - Hysteria2 for users (per-node isolation on the node side is not reliable yet)
+
+## Node build version and the cabinet's «требует обновления» (24.12)
+
+Every node sends its build (`fcore::VERSION`) at registration; the api stores it
+in `nodes.version` and exposes it in `/private/nodes` and `/private/nodes/stats`
+as `version` + `needs_update` (older than the build this api ships, or `null`
+for an old node binary that sends nothing). `GET /private/state` returns
+`required_node_version` (same value as `/private/install-token`'s
+`node_version`), and the public `GET /v1/version` returns
+`{"api": "...", "node": "v0.7.123"}` (CORS `*`) for the `/selfhosted` page.
+
+Update is the same installer, re-run on the node: it keeps uuid/keys/configs,
+refreshes the `fnode` binary from the build the api reports and restarts fnode.
+If the token names another shard/block the installer drops MASQUERADE rules of
+the previous block, rewrites `awg0-peer` + NAT for the new block and
+re-registers with the install token instead of reusing the old
+`/opt/fnode/api.token` (without a fresh `--token` it stops with an error).
+Downloads and API resolution try `frkn.app` / `fuckrkn1.xyz` / `frkn.org`
+(`SITE_BASE`/`API_ENDPOINT` still override).
+
+Reseller children stay on v1 connections for now; the v2 grants migration plan
+is `env/ai-tasks/selfhosted-resell-v2-migration.md` (env-level grants cannot
+pin a subset of nodes without a per-pool filter).
