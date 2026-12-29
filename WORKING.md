@@ -35,8 +35,12 @@
   лежит в `/opt/frkn.app/install-node/v0.7.138/` (frkn.app) и `/opt/frkn.org/install-node/v0.7.138/`
   (frkn.org + fuckrkn1.xyz) — все три отдают 200/15250840.
 - Тестовая нода `adn-99999-nl01` обновлена: `/private/nodes`/БД показывают `version = 0.7.138`,
-  статус `online`. Парк (20 нод) **не раскатан**.
-- Остаток: раскатка парка, `aarch64`-бандла нет (у 0.7.124 её тоже не было), Dopamine 4.8.14.252.
+  статус `online`. **Парк раскатан целиком: 20/20 нод на 0.7.138** (`nodes.version` = 0.7.138 у 20
+  строк, `/status` 20/20 Online). Туннели не рвутся: на `sh-0001-nl01` до/после рестарта
+  `awg0-peer` = 1289 пиров, `awg0-peer`/`awg1-peer` — состояние ядра, fnode на старте только
+  `add_peer` из снапшота, без flush.
+- Остаток: `aarch64`-бандла нет (у 0.7.124 её тоже не было), 45 personal/reseller-нод с `version
+  IS NULL` — обновятся своим установщиком; Dopamine 4.8.14.252.
 
 ### deepseek-v4.1 · триал в ЛК: пилюля «Триал», 0/2 ГБ, кнопки «Купить» — 24.12 07:03 → 08:25, ГОТОВО, выкачено
 - файлы: `src/http/response.rs` (`trial`, `trial_limit_bytes` в `SubscriptionResponse`),
