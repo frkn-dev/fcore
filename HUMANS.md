@@ -1,6 +1,22 @@
 # HUMANS.md
 
 ## Current
+- **29.12: дерево закоммичено целиком (7 коммитов, без деплоя).** Владелец: «все коммиты были,
+  ничего не выкидывать». Уехали три незакоммиченные фичи: (1) нода сообщает свою сборку —
+  `fcore::VERSION` в `NodeRequest` → `nodes.version` (миграция `0041`, api добавляет колонку и на
+  старте), `version` + `needs_update` в `/private/nodes[_stats]`, `required_node_version` в
+  `/private/state`, публичный `GET /v1/version` (`{api,node}`, CORS `*`) для `/selfhosted`;
+  **(2) geo:** `--static-cidr` — операторские блоки провайдеров (Cloudflare, anycast-CDN) в
+  публикуемую зону поверх DNS-прохода, дедуп + стабильная сортировка (sha256/304 не рвутся);
+  (3) алерты: `NodeRecovered` показывает реальный простой (считается ДО сброса `offline_since`),
+  а не время стабильности, и три текста говорят, что теряет клиент. Попутно закрыты две дырки,
+  без которых дерево не собиралось и не тестировалось: два тестовых литерала `Node` в
+  `memory/node.rs` без нового поля и `node_upsert_binds_bench_url_parameter`, прибитый к 24
+  параметрам (теперь считает колонки INSERT). `cargo check --all-targets` ok, `cargo test --bin api`
+  413 passed. Ветка `feature/peers`: `9fbfdb8 6ad4cfa b19d2c4 f19bfcc 66bb56b 4e7639b 540e394`.
+  **На проде этого ещё нет:** `GET /v1/version` отдаёт 405 на `api.frkn.app`/`api.fuckrkn1.xyz`/
+  `api.frkn.org`, страница `/selfhosted` показывает статичный фоллбэк `v0.7.124`, установщик
+  берёт `FNODE_VERSION_FALLBACK`, а не `RESOLVED_FNODE_VERSION` из api.
 - **22.12: share-подписка отдаёт AWG получателю (0.7.116, выкачено).** Клиент до 4.8.14.237 шлёт
   share-токен вместо `subscription_id` и не передаёт `auth_data.share_token` — `/v1/locations`
   отвечал 200 с нулём карточек, и у получателя ссылки в списке оставались только hysteria2/vless.
