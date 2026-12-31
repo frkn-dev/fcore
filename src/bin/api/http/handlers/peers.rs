@@ -393,6 +393,12 @@ pub struct PoolNode {
     /// reads `endpoint` stays byte-compatible.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<Endpoint>,
+    /// Bench URL of the node that owns this endpoint (`[node] bench_url`).
+    /// The speed test downloads the node's `/speedtest/` files from here; it
+    /// used to learn the URL only from `/status`, so an api the device could
+    /// not reach left the speed column empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speedtest_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1185,6 +1191,10 @@ fn pool_cards<N: NodeStorageOperations>(
                     obfuscation: obfuscation.clone(),
                     payload: payload.clone(),
                     endpoints: vec![entry_point],
+                    // The node's own bench URL travels with the endpoint: the
+                    // app's speed test then needs no `/status` round trip per
+                    // pass, and an api blip cannot blank the speed column.
+                    speedtest_url: node.bench_url.clone(),
                 },
             ));
         }
