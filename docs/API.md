@@ -366,6 +366,36 @@ VMess и Hysteria2). WG-семейство и `mtproto` в подписках н
   ```
 - **Response:** `200 OK` / `404` / `500`
 
+### `GET /v1/emergency_link?subscription_id={uuid}&base_url={https://...}&days={30}`
+
+Выпустить аварийную ссылку `frkn://e/…`: приложение расшифрует её своим ключом
+(`client/link_private.pem`) и поставит `base_url` первым в цепочку api для этой
+подписки (`Conf/emergencyEndpoints[<uuid>]`, живёт до `expires_at`).
+
+- **Auth:** нет (как `/subscription/{id}` — UUID подписки и есть пропуск)
+- **Query:**
+  - `subscription_id` — UUID подписки (обязателен; ссылка персональная)
+  - `base_url` — новый api-хост, только `https://`; по умолчанию
+    `emergency_link_base_url` из конфига, иначе `api_url`/`base_url`
+  - `days` — срок ссылки в днях, `0` = без срока (по умолчанию 30)
+- **Ключ:** `[service] emergency_link_public_key_path` в конфиге api (публичная
+  половина пары ссылок; без неё — `503`).
+- **Response:** `200 OK`
+  ```json
+  {
+    "status": 200,
+    "message": "ok",
+    "response": {
+      "link": "frkn://e/AX8omk…",
+      "url": "https://api.frkn2.org/",
+      "subscription_id": "uuid",
+      "epoch": 1798742275,
+      "expires_at": 1801334275
+    }
+  }
+  ```
+- `400` — невалидный `base_url`/`days`; `503` — ключ не сконфигурирован.
+
 ---
 
 ## Управление подключениями

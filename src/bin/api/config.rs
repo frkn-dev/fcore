@@ -448,6 +448,16 @@ pub struct ServiceConfig {
     pub admin_token: Option<String>,
     #[serde(default)]
     pub agw_private_key_path: Option<String>,
+    /// Public key of the emergency links (`frkn://e/…`, minted by
+    /// `GET /v1/emergency_link`). The app ships the matching private key, so
+    /// this half is not a secret; without it the route answers 503.
+    #[serde(default)]
+    pub emergency_link_public_key_path: Option<String>,
+    /// Default api base_url for minted emergency links when the request names
+    /// none: the mirror the link should move the app to. Falls back to
+    /// `api_url` / `base_url` of this instance.
+    #[serde(default)]
+    pub emergency_link_base_url: Option<String>,
     #[serde(default)]
     pub mrkting: Option<MrktingConfig>,
     #[serde(default)]

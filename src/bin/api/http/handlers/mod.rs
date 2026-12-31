@@ -4,6 +4,7 @@ pub mod amnezia;
 pub mod catalog;
 pub mod cluster;
 pub mod connection;
+pub mod emergency;
 pub mod iap;
 pub mod key;
 pub mod metrics;

@@ -15,9 +15,9 @@ use super::{
     crypto::{self, AesContext},
     filters::*,
     handlers::{
-        admin::*, amnezia::*, catalog::*, cluster::*, connection::*, healthcheck_handler, iap::*,
-        key::*, metrics::*, node::*, peers as peers_handlers, premium::*, premium_inventory::*,
-        private::*, score::*, share::*, subscription::*,
+        admin::*, amnezia::*, catalog::*, cluster::*, connection::*, emergency as emergency_handlers,
+        healthcheck_handler, iap::*, key::*, metrics::*, node::*, peers as peers_handlers, premium::*,
+        premium_inventory::*, private::*, score::*, share::*, subscription::*,
     },
     param::*,
     rejection,
@@ -87,6 +87,33 @@ where
             .clone()
             .unwrap_or_else(|| params.base_url.clone());
         let cors_origins = params.cors_origins.clone();
+
+        // Emergency link key (`frkn://e/…`): the public half seals the envelope.
+        // A missing or unreadable key only disables the mint route (503); it
+        // must never take the api down.
+        let emergency_link_key: Option<Arc<openssl::pkey::PKey<openssl::pkey::Public>>> = params
+            .emergency_link_public_key_path
+            .as_ref()
+            .filter(|path| !path.trim().is_empty())
+            .and_then(|path| {
+                let loaded = std::fs::read(path)
+                    .map_err(|err| err.to_string())
+                    .and_then(|pem| {
+                        openssl::pkey::PKey::public_key_from_pem(&pem).map_err(|err| err.to_string())
+                    });
+                match loaded {
+                    Ok(key) => Some(Arc::new(key)),
+                    Err(err) => {
+                        tracing::warn!("emergency link public key {path} is unusable: {err}");
+                        None
+                    }
+                }
+            });
+        let emergency_link_base = params
+            .emergency_link_base_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| api_base.clone());
 
         let mut cors_builder = warp::cors()
             .allow_methods(vec!["GET", "POST", "PUT", "DELETE", "OPTIONS"])
@@ -400,6 +427,25 @@ where
             .and(warp::path("version"))
             .and(warp::path::end())
             .and_then(public_version_handler);
+
+        // `GET /v1/emergency_link?subscription_id=…`: open like `/subscription/{id}`
+        // — the subscription id is the capability, and the cabinet/bot calls it
+        // from a server that still reaches the api when the user's zone is dark.
+        let get_emergency_link_route = warp::get()
+            .and(warp::path!("v1" / "emergency_link"))
+            .and(warp::path::end())
+            .and(warp::query::<emergency_handlers::EmergencyLinkQuery>())
+            .and(warp::any().map(move || emergency_link_key.clone()))
+            .and(with_param_string(emergency_link_base.clone()))
+            .and_then(
+                |query: emergency_handlers::EmergencyLinkQuery,
+                 key: Option<Arc<openssl::pkey::PKey<openssl::pkey::Public>>>,
+                 base: String| async move {
+                    Ok::<Box<dyn warp::Reply>, warp::Rejection>(
+                        emergency_handlers::get_emergency_link_handler(query, key, base),
+                    )
+                },
+            );
 
         let get_catalog_version_route = warp::get()
             .and(warp::path("v1"))
@@ -2390,6 +2436,7 @@ where
             .or(get_subscription_info_route)
             .or(get_subscription_by_ref_code_route)
             .or(get_subscription_traffic_route)
+            .or(get_emergency_link_route)
             .or(post_subscription_route)
             .or(put_subscription_route)
             .or(post_subscription_traffic_route)
