@@ -112,6 +112,17 @@
 
 ## История
 
+- **31.12 · peers: `nodes[].speedtest_url` в /v1/locations (0.7.140, выкачено)** — ветка `release/0.7.140`
+  (коммиты `c36b3d8` код, `67b4f86` bump). `PoolNode.speedtest_url = node.bench_url` (serde skip-if-none),
+  чтобы спидтест не зависел от `/status` (на iPhone `/status failed: every mirror is down` → все bench-URL
+  пусты → скорость «—»). Сборка build01 (`cargo zigbuild --release --bin api --target x86_64-unknown-linux-gnu`,
+  33m32s), sha256 `f288c214a23e2465…`, 21 956 392 Б. Выкачено на `darkmachine2`, бэкап
+  `/opt/api/api.bak-20261231-212120`; `/healthcheck` → Ok (v0.7.140), `/v1/version` 0.7.140 на всех 4 именах.
+  Живьём: `/v1/locations` `9c10b6ef-…` — 19 карточек, 41/41 нод с `speedtest_url`; `87cb04e0-…` — 9 карточек, 19/19.
+  `cargo check --all-targets` EXIT=0, `cargo test --bin api peers::` 117 passed. Работа попутно закрыла и
+  клиентскую часть (dopamine `fe865149`, сборка 4.8.14.255): приоритет bench — нода из карточки → `/status`,
+  и подпись «bench server unavailable (api did not answer)» при пустом bench-map.
+
 - **deepseek-v4.1 · share-подписка отдаёт AWG (0.7.116)** — 22.12 01:10 → 06:00 МСК, ветка
   `feature/peers`. Файлы: `src/bin/api/http/handlers/{share.rs,peers.rs}`, `Cargo.toml`.
   Клиент до 4.8.14.237 кладёт share-токен В `subscription_id` и не шлёт `auth_data` — `/v1/locations`

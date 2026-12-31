@@ -1,6 +1,11 @@
 # HUMANS.md
 
 ## Current
+- **31.12: `nodes[].speedtest_url` в `/v1/locations` (0.7.140, выкачено).** Спидтест в Dopamine брал bench-URL
+  только из `/status`; если с телефона api не отвечал (`every mirror is down`), скорость оставалась «—».
+  Теперь каждая нода карточки несёт свой `speedtest_url` (`PoolNode.speedtest_url = node.bench_url`), клиент
+  (dopamine 4.8.14.255) читает его первым и только при его отсутствии идёт в `/status`. Проверено живьём:
+  41/41 и 19/19 нод двух подписок отдают URL. Бэкап `/opt/api/api.bak-20261231-212120`, `/healthcheck` v0.7.140.
 - **22.12: share-подписка отдаёт AWG получателю (0.7.116, выкачено).** Клиент до 4.8.14.237 шлёт
   share-токен вместо `subscription_id` и не передаёт `auth_data.share_token` — `/v1/locations`
   отвечал 200 с нулём карточек, и у получателя ссылки в списке оставались только hysteria2/vless.
