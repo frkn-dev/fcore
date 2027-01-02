@@ -1,0 +1,16 @@
+[Unit]
+Description=FRKN node: repair the AI/social exit table (300) when the fail-closed watchdog has locked itself out
+Documentation=https://github.com/frkn-dev/fcore/blob/main/docs/router-geo.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/frkn-ai-exit-heal.sh
+# Stamp files (`/run/frkn-ai-exit-heal/<if>.last`) keep the cooldown honest
+# across runs; systemd creates the directory, so ProtectSystem=strict stays on.
+RuntimeDirectory=frkn-ai-exit-heal
+RuntimeDirectoryMode=0755
+ProtectSystem=strict
+PrivateTmp=true
+TimeoutStartSec=60

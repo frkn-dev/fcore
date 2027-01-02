@@ -1,0 +1,14 @@
+[Unit]
+Description=FRKN node: minute check that the AI/social exit table still has a live default route
+
+[Timer]
+# Cheap: two `ip route` reads and two `wg show` reads when everything is fine.
+# 60 s is short enough that a self-locked watchdog costs seconds of AI traffic,
+# not the 46 minutes it took on adn-99999-nl01.
+OnBootSec=90s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=frkn-ai-exit-heal.service
+
+[Install]
+WantedBy=timers.target
