@@ -1,6 +1,21 @@
 # HUMANS.md
 
 ## Current
+- **31.12: `GET /v1/emergency_link` выкачен — api 0.7.141.** Ручка минтит персональную аварийную
+  ссылку `frkn://e/<blob>`: RSA-2048 PKCS#1 оборачивает AES-256-GCM ключ, payload `{v,u,id,exp,epoch}`,
+  `u` только `https://`. Параметры: `subscription_id` (обязателен, uuid в `id`), `base_url` (дефолт из
+  `[service] emergency_link_base_url`, иначе `api_url`/`base_url`), `days` (30 по умолчанию, `0` — без
+  срока). Ключ — `[service] emergency_link_public_key_path` (публичная половина пары ссылки; нет ключа →
+  503). Тесты `handlers::emergency` 4/4, включая кросс-проверку внешним Python-декодером; `cargo check
+  --bin api` EXIT=0. Ветка `release/0.7.141`, коммиты `5c29349` (ручка + `docs/API.md`), `0143c8a`
+  (bump 0.7.141). Сборка build01 `/opt/build/src/fcore-141`, sha256 `77d8e71d…c6767`, 21 980 120 Б.
+  Выкачено на darkmachine2: бэкап `/opt/api/api.bak-20261231-234136`, `/healthcheck` → `Ok (v0.7.141)`,
+  `/v1/version` → 0.7.141; в `/opt/api/config.toml` добавлены `emergency_link_public_key_path =
+  "./frkn-link-public.pem"` (файл положен в `/opt/api/`) и `emergency_link_base_url =
+  "https://api.frkn.app/"`. Живая проба: ссылка с `base_url=https://api.frkn2.org/` расшифрована ключом
+  приложения (`dopamine/client/link_private.pem`) — payload совпал; дефолт без `base_url` даёт
+  `https://api.frkn.app/`, exp 30 дней. Runbook: `env/dev/docs/emergency-links.md`.
+
 - **31.12: `nodes[].speedtest_url` в `/v1/locations` (0.7.140, выкачено).** Спидтест в Dopamine брал bench-URL
   только из `/status`; если с телефона api не отвечал (`every mirror is down`), скорость оставалась «—».
   Теперь каждая нода карточки несёт свой `speedtest_url` (`PoolNode.speedtest_url = node.bench_url`), клиент
